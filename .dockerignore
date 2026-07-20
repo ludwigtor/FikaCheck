@@ -1,0 +1,38 @@
+# Data directories (persist on host, not in image)
+data/
+metrics/
+logs/
+
+# Development
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Environment
+.env
+.env.local
+
+# Git
+.git/
+.gitignore
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+*.egg-info/
+dist/
+build/
+
+# Local config (bind-mounted at runtime, never baked into the image)
+config.yaml

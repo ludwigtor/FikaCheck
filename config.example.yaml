@@ -1,0 +1,119 @@
+# FikaCheck configuration
+# ========================
+# Copy this file to config.yaml and adjust. config.yaml is gitignored —
+# it holds your repo list and prompts, and the control panel writes to it.
+
+# --- Git hosting providers -------------------------------------------------
+# Only the providers actually used by enabled repositories are initialised,
+# so you only need credentials for the ones you use.
+git:
+  default_provider: github   # used when a repo doesn't set `provider:`
+
+  github:
+    # owner is optional — you can also use "owner/repo" as the slug per repo
+    owner: your-github-username
+    # base_url: https://github.your-company.com/api/v3   # GitHub Enterprise
+
+  gitlab:
+    # namespace is optional — you can also use "group/project" as the slug
+    namespace: your-gitlab-group
+    # base_url: https://gitlab.your-company.com   # self-managed GitLab
+
+  bitbucket:
+    workspace: your-workspace
+    # base_url: https://api.bitbucket.org/2.0
+
+# --- Issue tracker (optional) ----------------------------------------------
+# When configured, FikaCheck finds ticket keys (e.g. PROJ-123) in the PR
+# title/branch/description, fetches the ticket, and asks the reviewer to
+# verify the change matches the ticket's stated requirements.
+# Set provider to "jira" (and JIRA_API_TOKEN in .env) to enable.
+tickets:
+  provider: none   # or "jira"
+  jira:
+    base_url: https://your-company.atlassian.net
+    email: you@company.com   # or set JIRA_EMAIL
+    fields:
+    - summary
+    - description
+    - issuetype
+    - status
+    - priority
+    - assignee
+
+# --- AI model ----------------------------------------------------------------
+ai:
+  provider: openai
+  model: gpt-5.1-codex-mini   # any OpenAI Responses API model works;
+                              # changes apply on the next poll cycle
+  prompt_generator_model: gpt-4o   # only used by the control panel's
+                                   # "Generate Custom Prompt" button
+  max_tokens: 30000
+
+# --- Repositories ------------------------------------------------------------
+# Add repos here or via the control panel (http://localhost:8080).
+# Each repo can have its own custom_prompt tuned to its tech stack — the
+# control panel can generate one for you from a tech stack description.
+# Without a custom_prompt, review.default_prompt below is used.
+repositories:
+- name: Example Repo
+  slug: your-github-username/example-repo   # or just "example-repo" with git.github.owner set
+  provider: github
+  ticket_project: null       # informational — shown in the control panel
+  enabled: false
+  auto_approve: false        # approve the PR when no critical issues found
+  index_branch: main         # branch indexed into the vector store
+  custom_prompt: null        # null = use review.default_prompt
+  review_rules:
+  - security
+  - bugs
+  - performance
+
+# --- Polling -------------------------------------------------------------
+polling:
+  interval_seconds: 300
+  skip_drafts: true
+
+# --- Review engine -----------------------------------------------------------
+review:
+  max_prompt_tokens: 30000
+  default_prompt: "You are a thorough code reviewer. Find real problems that will\
+    \ cause issues in production.\n\nOutput JSON:\n{\"issues\":[{\"severity\":\"critical|warning|info\"\
+    ,\"category\":\"security|performance|code-quality|bug\",\"title\":\"...\",\"description\"\
+    :\"...\",\"file_path\":\"...\",\"line_number\":N,\"code_snippet\":\"...\",\"suggestion\"\
+    :\"...\"}]}\n\nFLAG (in order of priority):\n\nCRITICAL — block merge:\n\
+    - Hardcoded secrets, API keys, passwords, tokens\n- SQL injection (actual string\
+    \ concatenation in queries)\n- XSS / unsafe HTML rendering of user input\n- Authentication\
+    \ / authorization bypass\n- Tokens or PII logged to stdout or files\n- Deserialization\
+    \ of untrusted input\n\nWARNING — request changes:\n- Unhandled exceptions\
+    \ / promise rejections\n- Resources not closed (files, connections, subscriptions)\n\
+    - Race conditions, missing locks where shared state is mutated\n- N+1 queries,\
+    \ obvious memory leaks\n- Missing input validation on external data\n- Optional\
+    \ / nullable values accessed without null checks\n- Errors silently swallowed\
+    \ without logging\n- Breaking changes to public APIs without justification\n\n\
+    INFO — suggest improvement:\n- Magic numbers/strings as constants\n- Duplicated\
+    \ logic that could be extracted\n- Outdated dependencies with known issues\n\n\
+    DO NOT FLAG:\n- Code style, formatting, naming conventions\n- Missing comments\
+    \ / documentation\n- Use of named SQL parameters or ORM methods\n- Subjective\
+    \ preferences\n\nWhen a ticket is provided, verify the change matches the\
+    \ ticket's stated scope.\n\nIf genuinely no issues, return {\"issues\":[]} —\
+    \ but most non-trivial PRs have at least one warning or info.\n"
+  ignore_files:
+  - '*.lock'
+  - package-lock.json
+  - yarn.lock
+  - '*.min.js'
+  - '*.min.css'
+  - dist/*
+  - build/*
+  - node_modules/*
+  - .terraform/*
+  - terraform.tfstate*
+
+# --- State & logging -----------------------------------------------------
+state:
+  file: data/reviewed_prs.json
+logging:
+  level: INFO
+  file: logs/reviewer.log
+  format: '{time:YYYY-MM-DD HH:mm:ss} | {level} | {message}'

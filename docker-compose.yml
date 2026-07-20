@@ -1,0 +1,58 @@
+services:
+  # FikaCheck reviewer (main polling service)
+  reviewer:
+    build: .
+    container_name: fikacheck-reviewer
+    restart: unless-stopped
+    environment:
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+      - GITLAB_TOKEN=${GITLAB_TOKEN:-}
+      - BITBUCKET_USERNAME=${BITBUCKET_USERNAME:-}
+      - BITBUCKET_ACCESS_TOKEN=${BITBUCKET_ACCESS_TOKEN:-}
+      - BITBUCKET_WORKSPACE=${BITBUCKET_WORKSPACE:-}
+      - JIRA_API_TOKEN=${JIRA_API_TOKEN:-}
+      - JIRA_EMAIL=${JIRA_EMAIL:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    volumes:
+      - ./config.yaml:/app/config.yaml
+      - ./logs:/app/logs
+      - ./data:/app/data
+      - ./metrics:/app/metrics
+    networks:
+      - fikacheck-network
+
+  # Control Panel API (FastAPI backend)
+  control-panel-api:
+    build:
+      context: .
+      dockerfile: control_panel/Dockerfile
+    container_name: fikacheck-control-api
+    restart: unless-stopped
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - PANEL_PASSWORD=${PANEL_PASSWORD:-}
+    volumes:
+      - ./config.yaml:/app/config.yaml
+      - ./data:/app/data           # Share state file with the reviewer
+      - ./metrics:/app/metrics
+    ports:
+      - "8081:8080"
+    networks:
+      - fikacheck-network
+
+  # Control Panel Frontend (React + Nginx)
+  control-panel-web:
+    build: ./control_panel/frontend
+    container_name: fikacheck-control-web
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      - control-panel-api
+    networks:
+      - fikacheck-network
+
+networks:
+  fikacheck-network:
+    driver: bridge

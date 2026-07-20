@@ -1,0 +1,29 @@
+# Secrets & local config — never commit these
+.env
+.env.local
+config.yaml
+
+# Private local notes — never published
+*.local.md
+
+# Runtime data (host-mounted volumes)
+data/
+logs/
+metrics/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Node
+node_modules/
+control_panel/frontend/build/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
