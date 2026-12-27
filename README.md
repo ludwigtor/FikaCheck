@@ -4,26 +4,31 @@
   <img src="img/logo.png" alt="FikaCheck" width="380">
 </p>
 
+[![CI](https://github.com/ludwigtor/FikaCheck/actions/workflows/ci.yml/badge.svg)](https://github.com/ludwigtor/FikaCheck/actions/workflows/ci.yml)
+
 **Self-hosted AI code reviewer for GitHub, GitLab, and Bitbucket.** Your pull requests get reviewed while you have fika.
 
-FikaCheck polls your repositories for open pull requests, reviews the changes with an LLM that can read the rest of your codebase for context, and posts inline comments + a summary directly on the PR. It runs entirely on your own infrastructure — no webhooks, no inbound traffic, works behind corporate firewalls.
+FikaCheck polls your repositories for open pull requests, reviews the changes with an OpenAI or Claude model that looks things up in the rest of your codebase, and posts inline comments + a summary directly on the PR. It runs entirely on your own infrastructure — no webhooks, no inbound traffic, works behind corporate firewalls.
 
 ```
 ☕ FikaCheck Review
 
-⚠️ 2 issues found - Please review
+⚠️ 1 issue found
 
-🔴 1 Critical
-- Hardcoded API key in `src/config.ts`
-
-🟡 1 Warnings
-- Unhandled promise rejection in fetchUsers
+🔴 Critical
+- Customer name is pasted into the SQL query in shop/orders.py
 
 ---
-Reviewed: 4 files, 182 lines changed
-📊 Commit: `a1b2c3d`
+Reviewed 2 files, 9 changed lines. Commit c0ffee1.
 
-🤖 Always verify with human review
+🤖 Written by AI. Always verify with a human review.
+```
+
+**See it work in a minute**, without keys, configuration or cost:
+
+```bash
+pip install -r requirements.txt
+python review_pr.py --demo
 ```
 
 ## Why polling instead of webhooks?
@@ -36,32 +41,30 @@ Most review bots need a public endpoint for webhooks. FikaCheck instead polls th
 
 ## Features
 
-**Review engine**
-- Reviews PRs on GitHub, GitLab, and Bitbucket Cloud (mix freely, per repo)
-- Three-tier severity model: 🔴 Critical (block merge) / 🟡 Warning (request changes) / 🔵 Info (suggestion)
-- Inline comments at file/line level plus a PR summary comment
-- Per-repo prompts tuned to each tech stack — or auto-generated from a stack description
-- Tracks state by commit SHA: new commits trigger a re-review, metadata changes don't
-- Hallucination filter: comments referencing files not in the diff are dropped
-- Signal over noise: the prompts explicitly forbid style/formatting/naming nits
+**Reviews**
+- GitHub, GitLab and Bitbucket Cloud, mixed freely
+- OpenAI or Claude, switched in the control panel
+- Inline comments on the right line, plus a summary on the PR
+- Per-repo prompts, written by you or generated from a tech stack description
+- After the first review, only new commits are reviewed. A merge from the main branch doesn't bring other people's work into the review, and a rebase leads to a full one
+
+**Few false alarms**
+- The model has to look things up in your code before it may report anything
+- Every finding needs evidence and a confidence. Weak ones, and ones about lines the PR doesn't touch, are dropped and logged
+- Style, formatting and naming are off limits. Suggestions (🔵) are hidden unless you ask for them
 
 **Codebase awareness**
-- The model reviews agentically — it can `read_file` / `list_directory` in your repo during the review to understand types, interfaces, and related code beyond the diff
-- Optional: each repo is indexed into an OpenAI vector store, giving the model semantic search across the full codebase via a `search_codebase` tool (re-indexed weekly, new repos indexed automatically)
+- `read_file`, `list_directory` and exact text search, in the PR's own revision
+- Optional semantic search through an OpenAI vector store
 
-**Issue tracker context (optional)**
-- Connect Jira and FikaCheck detects ticket keys (`PROJ-123`) in PR titles, branches, and descriptions, fetches the ticket, and verifies the change matches the stated requirements
-- No tracker configured? Reviews simply run without requirements context
+**Ticket context (optional)**
+- Finds Jira keys like `PROJ-123` in the title, branch and description, and compares the change with the ticket
 
 **Operations**
-- Web control panel: play/pause, add/edit repos, generate prompts, 30-day dashboard (PRs reviewed, issues found, hours saved)
-- Starts paused — nothing is posted until you press Start
-- Bootstrap mode: the first time a repo is seen — on install or when added later — its existing open PRs are marked as seen, so enabling FikaCheck never floods a backlog with comments
-- Rate-limit aware (honors Retry-After), automatic state cleanup for closed PRs
-
-**Privacy**
-- Every OpenAI call uses `store=false` — request/response content is not retained
-- Code is processed in-memory for the active request only; nothing else leaves your server
+- Spending limits per month, day and review
+- Control panel with start/pause, repositories, model choice, statistics, and a clear message when something is wrong
+- Starts paused, and leaves PRs that were already open alone
+- Temporary errors are retried. An expired token for one git host doesn't stop the others
 
 ## Architecture
 
@@ -77,29 +80,30 @@ Most review bots need a public endpoint for webhooks. FikaCheck instead polls th
 │           └───────────────────────┘                                       │
 └──────────┬───────────────────┬───────────────────┬────────────────────────┘
            ▼                   ▼                   ▼
-   GitHub/GitLab/Bitbucket   Jira (optional)     OpenAI API
-     (PRs, diffs, files)     (ticket context)    (review + vector search)
+   GitHub/GitLab/Bitbucket   Jira (optional)     OpenAI or Claude
+     (PRs, diffs, files)     (ticket context)    (reviews)
 ```
 
-Every poll cycle: fetch open PRs → skip already-reviewed SHAs → fetch diff → fetch linked tickets → agentic AI review → post inline + summary comments → record state and metrics.
+Every poll: fetch open PRs → skip reviewed commits → check the budget → fetch the diff → review → filter the findings → post → record.
 
 ## Quick start
 
-**Prerequisites:** Docker + Docker Compose, an OpenAI API key, and a token for your git host:
+**Prerequisites:** Docker + Docker Compose, an API key from [OpenAI](https://platform.openai.com/api-keys) or [Anthropic](https://platform.claude.com/settings/keys), and a token for your git host:
 
 - **GitHub** — fine-grained PAT with *Pull requests: Read & Write* and *Contents: Read* (or classic token with `repo` scope)
 - **GitLab** — personal access token with the `api` scope
 - **Bitbucket Cloud** — API token with `read:repository`, `read:pullrequest`, `write:pullrequest`
 
 ```bash
-git clone https://github.com/<you>/fikacheck.git
-cd fikacheck
+git clone https://github.com/ludwigtor/FikaCheck.git
+cd FikaCheck
 
 # 1. Credentials
-cp .env.example .env       # fill in OPENAI_API_KEY + your git host token(s)
+cp .env.example .env       # fill in one AI key + your git host token(s)
 
 # 2. Configuration
 cp config.example.yaml config.yaml   # add your repos (or do it in the UI later)
+                                     # using Claude? set ai.provider and ai.model
 
 # 3. Run
 docker compose up -d
@@ -107,17 +111,46 @@ docker compose up -d
 
 Open **http://localhost:8080**, add a repository, and press **▶ Start**.
 
-Look for this in `docker compose logs -f reviewer`:
+To test keys and connections:
 
-```
-github connection successful. Authenticated as: you
-All connections OK! Starting polling loop...
-Reviewer starting in PAUSED mode - use the Control Panel to start.
+```bash
+docker compose run --rm reviewer python main.py --check
 ```
 
 ## Configuration
 
 All configuration lives in `config.yaml` (gitignored — see [config.example.yaml](config.example.yaml) for the full annotated reference). The reviewer reloads it every poll cycle, so control panel changes apply without restarts.
+
+### Model
+
+```yaml
+ai:
+  provider: openai       # or anthropic
+  model: gpt-6.2-sol     # or claude-opus-5-6
+  effort: medium
+```
+
+| Model | Input / output, USD per million tokens |
+|---|---|
+| `gpt-6.2-sol` (default) | $2 / $10 |
+| `gpt-6-luna` | $0.10 / $0.50 |
+| `claude-opus-5-6` (default for Claude) | $4 / $20 |
+| `claude-sonnet-5-6` | $2 / $10 |
+| `claude-haiku-5-5` | $0.10 / $0.50, five times that for long prompts |
+
+Prices as of December 2026. Other models from the two vendors work too. If FikaCheck doesn't know the price of one, set it under `ai.prices`. Until then it is counted as the most expensive one.
+
+With Claude, *refusal fallback* is on: if the chosen model's safety filter declines a review, another Claude model may take over. Turn it off with `ai.refusal_fallback: false`.
+
+### Budget
+
+```yaml
+budget:
+  monthly_usd: 25
+  per_review_usd: 1.0
+```
+
+When a limit is reached, reviews wait and the panel says so. Nothing is lost. The amounts are calculated from the token usage the vendor reports, so treat the vendor's invoice as the truth, and set a limit there as well.
 
 ### Repositories
 
@@ -164,11 +197,11 @@ tickets:
     email: you@company.com      # + JIRA_API_TOKEN in .env
 ```
 
-With this enabled, a PR titled `PROJ-123: Add rate limiting` gets reviewed *against the ticket*: the model receives the ticket summary, description, type, status and priority, and flags changes that don't match the stated scope. Delete the section to run without it.
+With this enabled, a PR titled `PROJ-123: Add rate limiting` gets reviewed *against the ticket*: the model receives the ticket summary, description, type, status and priority, and flags changes that don't match the stated scope. Set `provider: none` to run without it.
 
 ### Custom prompts per repo
 
-Each repo can have its own review prompt describing the tech stack and what to flag or ignore. The control panel can generate one: enter a tech stack like `Java, Spring Boot, PostgreSQL`, click **🪄 Generate Custom Prompt**, review, save. Generated prompts follow the three-tier severity structure with stack-specific examples per tier.
+Each repo can have its own review prompt describing the tech stack and what to flag or ignore. The control panel can generate one: enter a tech stack like `Java, Spring Boot, PostgreSQL`, click **🪄 Generate Custom Prompt**, review, save. The rules about evidence and what not to flag always apply on top.
 
 ## Severity tiers
 
@@ -176,47 +209,53 @@ Each repo can have its own review prompt describing the tech stack and what to f
 |------|---------|----------|
 | 🔴 Critical | Block merge — real production impact | Hardcoded secrets, SQL injection, auth bypass, `Action: "*"` IAM |
 | 🟡 Warning | Request changes — real but non-blocking | Unhandled exceptions, N+1 queries, missing input validation |
-| 🔵 Info | Suggest improvement | Magic numbers, duplicated logic, outdated dependencies |
+| 🔵 Info | Suggestion, hidden by default | Duplicated logic, outdated dependencies |
 
-The prompts explicitly tell the model **not** to flag style, formatting, naming conventions, or missing documentation.
+Set `review.min_severity: info` to see suggestions too, or `critical` for the bare minimum. `review.min_confidence` decides how sure the model has to be.
 
-## Codebase indexing (vector store)
+## Semantic code search (optional)
 
-Enabled repos are indexed into an OpenAI vector store from their `index_branch`, giving the model semantic search across the full codebase during reviews. Indexing runs automatically for new repos and refreshes every Monday at 02:00.
-
-The search is exposed to the model as a plain `search_codebase` function tool backed by the vector store search API — FikaCheck runs the retrieval call itself, so it works identically with **every** model (hosted tools like `file_search` vary in support per model family and are deliberately not used). Search results carry real repo paths (stored as file attributes at index time), so the model can follow up with `read_file`.
+With `OPENAI_API_KEY` set, the source of enabled repositories is uploaded to an OpenAI vector store, so that the model can search by meaning. It works with Claude reviews too. It is refreshed daily, and only changed files are uploaded. Turn it off with `indexing.enabled: false`. Exact text search works either way.
 
 ```bash
-# Manual indexing
-docker exec fikacheck-reviewer python indexer.py --repo my-repo
-docker exec fikacheck-reviewer python indexer.py            # all enabled repos
-docker exec fikacheck-reviewer python indexer.py --list     # show vector store IDs
-
-# Delete all vector stores and start over
-docker exec fikacheck-reviewer python scripts/reset_vector_stores.py
+docker exec fikacheck-reviewer python indexer.py --list          # show the vector stores
+docker exec fikacheck-reviewer python indexer.py --repo my-repo  # refresh one now
+docker exec fikacheck-reviewer python scripts/reset_vector_stores.py        # show what a reset deletes
+docker exec fikacheck-reviewer python scripts/reset_vector_stores.py --yes  # delete
 ```
 
-## Testing a review locally
+## Trying things out safely
 
-Run a review against a real PR without Docker and without posting anything:
+| Command | Calls a model | Posts | Saves |
+|---|---|---|---|
+| `python review_pr.py --demo` | no | no | no |
+| `python review_pr.py --repo me/app --pr 12 --dry-run` | no | no | no |
+| `python main.py --once --dry-run` | no | no | no |
+| `python main.py --check` | no | no | no |
+| `python review_pr.py --repo me/app --pr 12` | **yes, billed** | no | no |
 
-```bash
-pip install -r requirements.txt
-python test_review.py --repo my-repo --pr 123                  # print findings
-python test_review.py --repo my-repo --pr 123 --dry-run        # print the prompt only
-python test_review.py --repo my-repo --pr 123 --show-comments  # render the comments
-```
+The dry run of a pull request prints exactly what would be sent, and roughly what it would cost.
 
 ## Cost
 
-With `gpt-5.1-codex-mini` and typical ~500-line PRs: roughly **$0.05–0.10 per PR**, so a team doing 100 PRs/month lands around **$5–10/month**. Vector store storage is free for the first 1 GB. Token usage per review is logged to `metrics/` if you want to track spend.
+It depends on the size of your PRs, how much the model looks up, and the model. Do a dry run for the size of the first request, then one billed `review_pr.py`, which prints its actual cost. Every review's token usage and cost is logged in `metrics/`.
+
+**Reviewing a public repository?** Anyone can open a pull request there, and each one costs you money. Set a budget.
+
+## Privacy
+
+- Diffs, and the files the model looks up, are sent to the vendor you choose. Nothing else leaves your server, apart from the semantic index if you use it
+- Source code is kept in memory during a review and never written to disk
+- OpenAI requests use `store=false`. OpenAI may still keep abuse monitoring logs for a limited time, depending on your agreement
+- `claude-opus-5-6` requires 30-day data retention at Anthropic. With a zero data retention agreement, use `claude-opus-5-5`
+- The semantic index is stored at OpenAI until you delete it
 
 ## Persistent data
 
 | Path | Contents |
 |------|----------|
 | `config.yaml` | Repos, prompts, settings (control panel writes here) |
-| `data/` | Review state (per commit SHA), pause state, vector store registry |
+| `data/` | Review state, pause state, current problems, index registry |
 | `metrics/` | Daily review/indexing logs (JSONL) powering the dashboard |
 | `logs/` | Application logs |
 
@@ -228,10 +267,12 @@ All host-mounted — they survive restarts, rebuilds, and reboots. Back up with 
 No. The first time FikaCheck sees a repo — on install or when you add one later — its currently open PRs are bootstrapped as "seen". Only new PRs and new commits get reviewed.
 
 **What triggers a re-review?**
-A new commit on the PR (tracked by SHA). Title/description/reviewer changes don't.
+A new commit on the PR. Changes to the title, description or reviewers don't. A review that failed is also tried again when you change model.
 
 **Auto-approve doesn't work?**
 Git hosts refuse self-approval — if the token belongs to the same account that opened the PR, the approve call is rejected (GitHub returns 422). Run FikaCheck with its own bot account for `auto_approve` to work.
+
+Think twice before using it where outsiders can open PRs. The text of a pull request is input to the model, and could be written to talk it into a clean review.
 
 **Can I run it without the control panel?**
 Yes — the reviewer container is self-sufficient. But note it starts paused; either use the panel once or write `{"paused": false}` to `data/reviewer_state.json`.
@@ -241,6 +282,22 @@ Set `PANEL_PASSWORD` in `.env` and the panel requires a password (sent as a Bear
 
 **GitHub Enterprise / self-managed GitLab / Bitbucket Server?**
 GitHub Enterprise works via `git.github.base_url`, self-managed GitLab via `git.gitlab.base_url`. Bitbucket Server/Data Center (self-hosted) has a different API than Bitbucket Cloud and isn't supported yet — contributions welcome.
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+ruff check .
+
+cd control_panel/frontend
+npm ci && npm test
+npm start     # the panel, against the API from docker compose
+```
+
+The tests need no keys and cost nothing. They run against a local fake of each service, ignore your `.env`, and refuse to use a real key or contact another machine. CI runs them on Python 3.11 to 3.13, builds the Docker images, and runs the demo in a container without network.
+
+Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

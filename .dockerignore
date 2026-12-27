@@ -4,6 +4,13 @@ metrics/
 logs/
 
 # Development
+tests/
+.github/
+.pytest_cache/
+.ruff_cache/
+requirements-dev.txt
+control_panel/frontend/
+img/
 node_modules/
 __pycache__/
 *.pyc
@@ -36,3 +43,7 @@ build/
 
 # Local config (bind-mounted at runtime, never baked into the image)
 config.yaml
+
+# Private notes and editor settings
+.claude/
+*.local.md
