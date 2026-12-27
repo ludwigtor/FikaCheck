@@ -29,7 +29,7 @@ function RepoCard({ repo, onEdit, onDelete, onToggleEnabled }) {
           {repo.ticket_project && <span className="badge">🎫 {repo.ticket_project}</span>}
           {!repo.enabled && <span className="badge badge-disabled">Disabled</span>}
         </div>
-        <div className="repo-stats">
+        <div className="repo-numbers">
           <span>{repo.stats?.prs_reviewed || 0} PRs reviewed</span>
           <span>•</span>
           <span>{repo.stats?.issues_found || 0} issues found</span>
@@ -43,7 +43,7 @@ function RepoList({ repos, onAdd, onEdit, onDelete, onToggleEnabled }) {
   return (
     <div className="repo-section">
       <div className="section-header">
-        <h2>REPOSITORIES</h2>
+        <h2>Repositories</h2>
         <button className="btn btn-primary" onClick={onAdd}>
           + Add Repository
         </button>

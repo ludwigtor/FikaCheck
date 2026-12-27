@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { apiFetch } from './api';
+import Modal from './Modal';
 
 function AddRepoModal({ repo, onClose, onSave }) {
   const [formData, setFormData] = useState({
@@ -9,8 +10,8 @@ function AddRepoModal({ repo, onClose, onSave }) {
     ticket_project: '',
     index_branch: 'main',
     enabled: true,
-    custom_prompt: '',
-    review_rules: ['security', 'bugs', 'performance']
+    auto_approve: false,
+    custom_prompt: ''
   });
 
   const [techStack, setTechStack] = useState('');
@@ -26,8 +27,8 @@ function AddRepoModal({ repo, onClose, onSave }) {
         ticket_project: repo.ticket_project || '',
         index_branch: repo.index_branch || 'main',
         enabled: repo.enabled ?? true,
-        custom_prompt: repo.custom_prompt || '',
-        review_rules: repo.review_rules || ['security', 'bugs', 'performance']
+        auto_approve: repo.auto_approve ?? false,
+        custom_prompt: repo.custom_prompt || ''
       });
     }
   }, [repo]);
@@ -48,13 +49,7 @@ function AddRepoModal({ repo, onClose, onSave }) {
 
     setGenerating(true);
     try {
-      const response = await apiFetch('/generate-prompt', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tech_stack: techStack })
-      });
-
-      const data = await response.json();
+      const data = await apiFetch('/generate-prompt', { method: 'POST', json: { tech_stack: techStack } });
       setFormData(prev => ({
         ...prev,
         custom_prompt: data.custom_prompt
@@ -76,23 +71,23 @@ function AddRepoModal({ repo, onClose, onSave }) {
       return;
     }
 
-    onSave(formData);
+    // Empty means "not set", not an empty text
+    onSave({
+      ...formData,
+      ticket_project: formData.ticket_project.trim() || null,
+      custom_prompt: formData.custom_prompt.trim() || null,
+      index_branch: formData.index_branch.trim() || 'main'
+    });
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <h2>{repo ? 'Edit Repository' : 'Add New Repository'}</h2>
-          <button className="modal-close" onClick={onClose}>×</button>
-        </div>
-
+    <Modal title={repo ? 'Edit repository' : 'Add repository'} onClose={onClose}>
         <form onSubmit={handleSubmit}>
           <div className="form-group">
-            <label>Repository Name</label>
+            <label htmlFor="repo-name">Repository Name</label>
             <input
               type="text"
-              name="name"
+              id="repo-name" name="name"
               value={formData.name}
               onChange={handleChange}
               placeholder="e.g., My Web App"
@@ -101,8 +96,8 @@ function AddRepoModal({ repo, onClose, onSave }) {
           </div>
 
           <div className="form-group">
-            <label>Git Provider *</label>
-            <select name="provider" value={formData.provider} onChange={handleChange}>
+            <label htmlFor="repo-provider">Git Provider *</label>
+            <select id="repo-provider" name="provider" value={formData.provider} onChange={handleChange}>
               <option value="github">GitHub</option>
               <option value="gitlab">GitLab</option>
               <option value="bitbucket">Bitbucket</option>
@@ -113,10 +108,10 @@ function AddRepoModal({ repo, onClose, onSave }) {
           </div>
 
           <div className="form-group">
-            <label>Repository Slug *</label>
+            <label htmlFor="repo-slug">Repository Slug *</label>
             <input
               type="text"
-              name="slug"
+              id="repo-slug" name="slug"
               value={formData.slug}
               onChange={handleChange}
               placeholder={
@@ -140,31 +135,31 @@ function AddRepoModal({ repo, onClose, onSave }) {
           </div>
 
           <div className="form-group">
-            <label>Ticket Project Key</label>
+            <label htmlFor="repo-ticket_project">Ticket Project Key</label>
             <input
               type="text"
-              name="ticket_project"
+              id="repo-ticket_project" name="ticket_project"
               value={formData.ticket_project}
               onChange={handleChange}
               placeholder="e.g., PROJ (optional)"
             />
             <small>
-              Optional — issue tracker project key, shown for reference.<br/>
-              Ticket keys like <strong>PROJ-123</strong> are auto-detected from PR titles and branches.
+              Optional. Ticket keys like <strong>PROJ-123</strong> are found in PR titles and branches.<br/>
+              With a project key here, only tickets from that project are used.
             </small>
           </div>
 
           <div className="form-group">
-            <label>Index Branch</label>
+            <label htmlFor="repo-index_branch">Index Branch</label>
             <input
               type="text"
-              name="index_branch"
+              id="repo-index_branch" name="index_branch"
               value={formData.index_branch}
               onChange={handleChange}
               placeholder="main"
             />
             <small>
-              Branch to index for codebase-aware reviews (default: main).<br/>
+              Branch used for semantic code search (default: main).<br/>
               Use <strong>develop</strong> or <strong>master</strong> if that's your main line.
             </small>
           </div>
@@ -188,9 +183,9 @@ function AddRepoModal({ repo, onClose, onSave }) {
           </div>
 
           <div className="form-group">
-            <label>Custom Review Prompt</label>
+            <label htmlFor="repo-custom_prompt">Custom Review Prompt</label>
             <textarea
-              name="custom_prompt"
+              id="repo-custom_prompt" name="custom_prompt"
               value={formData.custom_prompt}
               onChange={handleChange}
               rows={12}
@@ -211,6 +206,15 @@ function AddRepoModal({ repo, onClose, onSave }) {
               />
               Enabled
             </label>
+            <label title="Needs a bot account of its own: git hosts refuse approval of your own PRs">
+              <input
+                type="checkbox"
+                name="auto_approve"
+                checked={formData.auto_approve}
+                onChange={handleChange}
+              />
+              Approve PRs without critical issues
+            </label>
           </div>
 
           <div className="modal-footer">
@@ -222,8 +226,7 @@ function AddRepoModal({ repo, onClose, onSave }) {
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </Modal>
   );
 }
 

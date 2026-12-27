@@ -4,6 +4,7 @@
 /* Light: "konditori" — warm cream, cinnamon and chocolate.
    Matches the beige of the FikaCheck logo. */
 :root {
+  color-scheme: light;
   --bg: #f6efe3;
   --surface: #fffdf8;
   --surface-alt: #f8f1e4;
@@ -34,6 +35,7 @@
 /* Dark: "fika efter mörkrets inbrott" — near-black charcoal with warm
    caramel accents, matching the logo artwork. */
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg: #161311;
   --surface: #201c18;
   --surface-alt: #29231e;
@@ -247,7 +249,6 @@ body {
 }
 
 .dashboard h2 {
-  margin-bottom: 1.5rem;
   color: var(--text);
   font-size: 1.3rem;
 }
@@ -260,6 +261,9 @@ body {
 }
 
 .stat-card {
+  display: flex;
+  flex-direction: column;
+  font: inherit;
   text-align: center;
   padding: 1.5rem;
   background: var(--surface-alt);
@@ -415,7 +419,7 @@ body {
   background: var(--text-faint);
 }
 
-.repo-stats {
+.repo-numbers {
   font-size: 0.9rem;
   color: var(--text-muted);
   display: flex;
@@ -437,6 +441,11 @@ body {
 
 .btn:hover {
   background: var(--surface-hover);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .btn-primary {
@@ -548,6 +557,7 @@ body {
 }
 
 .form-group input,
+.form-group select,
 .form-group textarea {
   width: 100%;
   padding: 0.7rem;
@@ -560,6 +570,7 @@ body {
 }
 
 .form-group input:focus,
+.form-group select:focus,
 .form-group textarea:focus {
   outline: none;
   border-color: var(--accent);
@@ -677,8 +688,8 @@ body {
   background: var(--warning-hover);
 }
 
-/* Per-Repo Stats Table */
-.repo-stats {
+/* Activity per repository */
+.activity {
   background: var(--surface);
   border-radius: 12px;
   padding: 2rem;
@@ -686,24 +697,24 @@ body {
   margin-top: 1.5rem;
 }
 
-.repo-stats h2 {
+.activity h2 {
   margin-top: 0;
   margin-bottom: 1.25rem;
   font-size: 1.1rem;
   color: var(--text);
 }
 
-.repo-stats-table-wrap {
+.activity-table-wrap {
   overflow-x: auto;
 }
 
-.repo-stats-table {
+.activity-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 0.9rem;
 }
 
-.repo-stats-table thead th {
+.activity-table thead th {
   text-align: left;
   padding: 0.6rem 0.75rem;
   border-bottom: 2px solid var(--border);
@@ -712,39 +723,42 @@ body {
   white-space: nowrap;
 }
 
-.repo-stats-table th.num,
-.repo-stats-table td.num {
+.activity-table th.num,
+.activity-table td.num {
   text-align: right;
 }
 
-.repo-stats-table th.sortable {
+.activity-table th button {
+  background: none;
+  border: none;
+  font: inherit;
+  color: inherit;
   cursor: pointer;
-  user-select: none;
 }
 
-.repo-stats-table th.sortable:hover {
+.activity-table th button:hover {
   color: var(--accent);
 }
 
-.repo-stats-table tbody tr {
+.activity-table tbody tr {
   border-bottom: 1px solid var(--border-light);
 }
 
-.repo-stats-table tbody tr:hover {
+.activity-table tbody tr:hover {
   background: var(--surface-hover);
 }
 
-.repo-stats-table tbody td {
+.activity-table tbody td {
   padding: 0.6rem 0.75rem;
   vertical-align: middle;
   color: var(--text);
 }
 
-.repo-stats-table .row-disabled {
+.activity-table .row-disabled {
   color: var(--text-faint);
 }
 
-.repo-stats-table .status-dot {
+.activity-table .status-dot {
   display: inline-block;
   width: 8px;
   height: 8px;
@@ -775,15 +789,183 @@ body {
 }
 
 .bar-fill {
+  background: var(--accent);
   height: 100%;
   border-radius: 3px;
   transition: width 0.3s ease;
 }
 
-.bar-fill-prs {
-  background: var(--accent);
-}
-
 .bar-fill-issues {
   background: var(--warning);
+}
+
+/* Clickable numbers and names */
+button.stat-card {
+  cursor: pointer;
+  transition: border-color 0.2s, background 0.2s;
+}
+
+button.stat-card:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
+
+.link {
+  background: none;
+  border: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.link:hover,
+.review-list a:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Period switch */
+.segmented {
+  display: flex;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.segmented button {
+  padding: 0.4rem 0.9rem;
+  border: none;
+  font: inherit;
+  font-size: 0.85rem;
+  background: var(--surface);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.segmented button.active {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+/* Findings by severity and category */
+.breakdowns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 2rem;
+  margin-top: 1.5rem;
+}
+
+.breakdown h3 {
+  font-size: 0.9rem;
+  color: var(--text-muted);
+  margin-bottom: 0.6rem;
+}
+
+.breakdown-row,
+.budget-bar {
+  display: grid;
+  grid-template-columns: 8.5rem 1fr auto;
+  align-items: center;
+  gap: 0.8rem;
+  font-size: 0.9rem;
+  padding: 0.2rem 0;
+}
+
+.breakdown-row .bar-track,
+.budget-bar .bar-track {
+  width: 100%;
+}
+
+/* Problems and budget */
+.problems {
+  background: var(--danger-bg);
+  border: 1px solid var(--danger);
+  border-radius: 12px;
+  padding: 1rem 1.5rem;
+  margin-bottom: 1.5rem;
+  overflow-wrap: anywhere;
+}
+
+.problems ul {
+  margin: 0.4rem 0 0 1.2rem;
+}
+
+.since {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.budget {
+  background: var(--surface);
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
+  padding: 0.8rem 1.5rem;
+  margin-bottom: 1.5rem;
+}
+
+.budget-numbers {
+  font-variant-numeric: tabular-nums;
+}
+
+.bar-full {
+  background: var(--danger);
+}
+
+.show-more {
+  margin-top: 1rem;
+}
+
+/* Dialogs */
+.modal-body {
+  padding: 1.5rem;
+}
+
+.form-error {
+  background: var(--danger-bg);
+  border: 1px solid var(--danger);
+  border-radius: 6px;
+  padding: 0.7rem 1rem;
+  margin-bottom: 1rem;
+}
+
+.form-group small.hint-warning {
+  color: var(--danger);
+}
+
+.review-list {
+  list-style: none;
+}
+
+.review-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.7rem 0;
+  border-bottom: 1px solid var(--border-light);
+  overflow-wrap: anywhere;
+}
+
+.review-list a {
+  color: var(--text);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.review-list small {
+  display: block;
+  color: var(--text-muted);
+}
+
+.outcome {
+  white-space: nowrap;
+}
+
+.outcome-failed {
+  color: var(--danger);
 }

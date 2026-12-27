@@ -5,80 +5,67 @@ Web interface for managing repositories and viewing metrics.
 """
 
 import hmac
-import os
-from datetime import datetime, timedelta
-from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import yaml
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
-from openai import OpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
-from src.metrics import (
-    MINUTES_SAVED_PER_PR,
-    PRICE_EMBEDDING_PER_1M_USD,
-    read_jsonl,
-    review_cost_usd,
+from src import budget
+from src.config import (
+    API_KEY_VARS,
+    DEFAULT_MODELS,
+    AISettings,
+    ConfigError,
+    ai_settings,
+    check_config,
+    env,
+    read_config_file,
+    with_defaults,
 )
+from src.llm import LLMError, create_backend
+from src.metrics import Metrics, is_completed, review_cost_usd, summarize
+from src.pricing import find_price
+from src.prompts import GENERATOR_PROMPT
 from src.runtime_state import is_paused, set_paused
+from src.status_board import read_status
 
-# ============================================================================
-# PANEL AUTHENTICATION
-# ============================================================================
+load_dotenv(".env")
+
+CONFIG_PATH = "config.yaml"
+#: Offered in the panel. Any other model can be set in config.yaml.
+MODEL_CHOICES = {
+    "openai": ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6.3-astra"],
+    "anthropic": ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2"],
+}
+
 # Set PANEL_PASSWORD to require `Authorization: Bearer <password>` on every
 # API call. Empty/unset = no auth (trusted-network mode).
-PANEL_PASSWORD = os.getenv("PANEL_PASSWORD", "")
 
 
 def require_auth(request: Request):
-    if not PANEL_PASSWORD:
+    password = env("PANEL_PASSWORD")
+    if not password or request.url.path == "/":  # health probe stays open
         return
-    if request.url.path == "/":
-        return  # health probe stays open
-    supplied = request.headers.get("authorization", "")
-    if not hmac.compare_digest(supplied, f"Bearer {PANEL_PASSWORD}"):
+    # As bytes: compare_digest refuses str with characters outside ASCII.
+    # Browsers send those as latin-1, most other clients as UTF-8.
+    supplied = request.headers.get("authorization", "").encode("latin-1")
+    expected = [f"Bearer {password}".encode()]
+    try:
+        expected.append(f"Bearer {password}".encode("latin-1"))
+    except UnicodeEncodeError:
+        pass
+    if not any([hmac.compare_digest(supplied, e) for e in expected]):
         raise HTTPException(status_code=401, detail="Invalid or missing panel password")
 
 
-# Initialize FastAPI (the auth dependency applies to every route)
 app = FastAPI(title="FikaCheck Control Panel", dependencies=[Depends(require_auth)])
+metrics = Metrics()
 
-if PANEL_PASSWORD:
-    logger.info("Panel authentication enabled")
-else:
-    logger.warning("Panel authentication disabled — set PANEL_PASSWORD to require a password")
-
-# CORS for local development
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Allow all origins for simplicity
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Initialize OpenAI (used for the prompt generator)
-openai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-
-# Paths
-CONFIG_PATH = Path("config.yaml")
-METRICS_PATH = Path("metrics")
-
-
-def _read_indexing_events(date: str) -> List[dict]:
-    """Read all indexing events for a given date."""
-    return read_jsonl(METRICS_PATH / f"indexing_{date}.jsonl")
-
-
-def _indexing_cost_usd_for_date(date: str) -> float:
-    """Sum the estimated embedding cost across all indexing events on a date."""
-    total_tokens = sum(
-        (ev.get("estimated_tokens") or 0) for ev in _read_indexing_events(date)
-    )
-    return (total_tokens * PRICE_EMBEDDING_PER_1M_USD) / 1_000_000
+if not env("PANEL_PASSWORD"):
+    logger.warning("Panel authentication disabled, set PANEL_PASSWORD to require a password")
 
 
 # ============================================================================
@@ -86,377 +73,293 @@ def _indexing_cost_usd_for_date(date: str) -> float:
 # ============================================================================
 
 class RepoConfig(BaseModel):
-    """Repository configuration"""
-    name: str
+    name: str = Field(min_length=1)
     slug: str
-    provider: str = "github"
+    provider: Literal["github", "gitlab", "bitbucket"] = "github"
     ticket_project: Optional[str] = None
     enabled: bool = True
     auto_approve: bool = False
     index_branch: str = "main"
     custom_prompt: Optional[str] = None  # None = use review.default_prompt
-    review_rules: List[str] = ["security", "bugs", "performance"]
+
+    @field_validator("slug")
+    @classmethod
+    def clean_slug(cls, value: str) -> str:
+        value = value.strip().strip("/")
+        parts = value.split("/")
+        if not value or any(not p or p in (".", "..") for p in parts) or any(c in value for c in " ?#%\\:"):
+            raise ValueError("Use the repository's path, like owner/repo, not a link")
+        return value
 
 
 class GeneratePromptRequest(BaseModel):
-    """Request to generate custom prompt from tech stack"""
-    tech_stack: str
+    tech_stack: str = Field(min_length=1, max_length=2000)
 
 
-class DashboardStats(BaseModel):
-    """Dashboard statistics"""
-    period: str
-    prs_reviewed: int
-    issues_found: int
-    total_cost_usd: float
-    hours_saved_estimate: float
-
-
-class RepoStats(BaseModel):
-    """Per-repository statistics"""
-    slug: str
-    name: str
-    prs_reviewed: int
-    issues_found: int
-    cost_usd: float
-    enabled: bool
+class AIChoice(BaseModel):
+    provider: Literal["openai", "anthropic"]
+    model: str = Field(min_length=1, max_length=100)
+    effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
 
 
 # ============================================================================
 # CONFIG MANAGEMENT
 # ============================================================================
 
-def load_config() -> dict:
-    """Load config.yaml"""
+def load_raw_config() -> dict:
+    """The file as written. This is what gets saved back, without defaults."""
     try:
-        with open(CONFIG_PATH) as f:
-            return yaml.safe_load(f)
-    except Exception as e:
-        logger.error(f"Failed to load config: {e}")
-        raise HTTPException(status_code=500, detail="Failed to load config")
+        config = read_config_file(CONFIG_PATH)
+    except (ConfigError, OSError) as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    if not isinstance(config.get("repositories"), list):
+        config["repositories"] = []
+    return config
 
 
-def save_config(config: dict):
-    """Save config.yaml"""
+def save_config(config: dict) -> None:
+    errors = [text for level, text in check_config(with_defaults(config)) if level == "error"]
+    if errors:
+        raise HTTPException(status_code=400, detail="; ".join(errors))
     try:
-        with open(CONFIG_PATH, "w") as f:
-            yaml.dump(config, f, default_flow_style=False, sort_keys=False)
-    except Exception as e:
+        # Prepared first, so an error here can't leave a half-written file.
+        # Written in place: replacing a bind-mounted file breaks the mount.
+        text = yaml.safe_dump(config, default_flow_style=False, sort_keys=False, allow_unicode=True)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            f.write(text)
+    except (OSError, yaml.YAMLError) as e:
         logger.error(f"Failed to save config: {e}")
-        raise HTTPException(status_code=500, detail="Failed to save config")
+        raise HTTPException(status_code=500, detail="Failed to save config") from e
+
+
+def find_repo(config: dict, slug: str) -> int:
+    for i, repo in enumerate(config["repositories"]):
+        if repo.get("slug") == slug:
+            return i
+    raise HTTPException(status_code=404, detail="Repository not found")
 
 
 # ============================================================================
-# METRICS
-# ============================================================================
-
-def read_daily_reviews(date: str) -> List[dict]:
-    """Read all reviews for a given date"""
-    return read_jsonl(METRICS_PATH / f"reviews_{date}.jsonl")
-
-
-def get_30day_stats() -> DashboardStats:
-    """
-    Get aggregate stats for the last 30 days.
-
-    All numbers come from the review event logs (reviews_*.jsonl). Each entry
-    is one completed review of a PR at a specific SHA, so re-reviews after
-    new commits count as separate events — which matches what "PRs Reviewed"
-    means to a human reading the dashboard.
-    """
-    total_reviews = 0
-    total_comments = 0
-    cost_usd = 0.0
-
-    for i in range(30):
-        date = (datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d")
-        for review in read_daily_reviews(date):
-            total_reviews += 1
-            total_comments += review.get("comments", 0)
-            cost_usd += review_cost_usd(review)
-        cost_usd += _indexing_cost_usd_for_date(date)
-
-    hours_saved = (total_reviews * MINUTES_SAVED_PER_PR) / 60
-
-    return DashboardStats(
-        period="last_30_days",
-        prs_reviewed=total_reviews,
-        issues_found=total_comments,
-        total_cost_usd=round(cost_usd, 2),
-        hours_saved_estimate=round(hours_saved, 1)
-    )
-
-
-def get_repo_stats() -> List[RepoStats]:
-    """Get per-repo stats for last 30 days"""
-    config = load_config()
-    repo_stats = {}
-
-    # Initialize stats for all repos
-    for repo in config.get("repositories", []):
-        repo_stats[repo["slug"]] = {
-            "slug": repo["slug"],
-            "name": repo["name"],
-            "prs_reviewed": 0,
-            "issues_found": 0,
-            "cost_usd": 0.0,
-            "enabled": repo.get("enabled", True)
-        }
-
-    # Aggregate from review logs
-    for i in range(30):
-        date = (datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d")
-        reviews = read_daily_reviews(date)
-
-        for review in reviews:
-            repo_slug = review.get("repo")
-            if repo_slug in repo_stats:
-                repo_stats[repo_slug]["prs_reviewed"] += 1
-                repo_stats[repo_slug]["issues_found"] += review.get("comments", 0)
-                repo_stats[repo_slug]["cost_usd"] += review_cost_usd(review)
-
-        # Distribute indexing cost per repo as well
-        for ev in _read_indexing_events(date):
-            repo_slug = ev.get("repo")
-            if repo_slug in repo_stats:
-                tokens = ev.get("estimated_tokens") or 0
-                repo_stats[repo_slug]["cost_usd"] += (tokens * PRICE_EMBEDDING_PER_1M_USD) / 1_000_000
-
-    # Round costs
-    for stats in repo_stats.values():
-        stats["cost_usd"] = round(stats["cost_usd"], 2)
-
-    return [RepoStats(**stats) for stats in repo_stats.values()]
-
-
-# ============================================================================
-# AI PROMPT GENERATION
-# ============================================================================
-
-def generate_custom_prompt(tech_stack: str) -> str:
-    """Generate stack-specific review prompt using OpenAI"""
-
-    system_prompt = """You are a code review prompt expert. Generate thorough, three-tier code review prompts that find real production issues without flooding PRs with noise.
-
-The generated prompt MUST instruct the model to output this exact JSON structure (one line, compact form):
-{"issues":[{"severity":"critical|warning|info","category":"security|performance|code-quality|bug","title":"...","description":"...","file_path":"...","line_number":N,"code_snippet":"...","suggestion":"..."}]}
-
-The generated prompt MUST use three concrete severity tiers, in this order:
-
-CRITICAL — block merge. Real production-impact issues:
-- Hardcoded secrets, tokens, API keys, credentials in any file
-- SQL injection via string concatenation in raw queries (NOT named parameters or ORM methods)
-- XSS, command injection, deserialization of untrusted input
-- Authentication / authorization bypass
-- Tokens, secrets, or PII logged via print/console/log statements
-
-WARNING — request changes. Real but non-blocking issues:
-- Unhandled exceptions, promise rejections, missing await
-- Resources not closed (files, connections, subscriptions, intervals)
-- Race conditions, missing locks where shared state is mutated
-- N+1 queries, obvious memory leaks
-- Missing input validation on external data
-- Optional / nullable values accessed without null checks
-- Errors silently swallowed without logging
-
-INFO — suggest improvement. Lower-priority but still actionable:
-- Magic numbers/strings that should be constants
-- Duplicated logic that could be extracted
-- Outdated dependencies with known issues
-
-EXPLICITLY DO NOT FLAG:
-- Code style, formatting, naming conventions, indentation
-- Missing comments / documentation
-- Subjective preferences
-- Use of named SQL parameters or ORM methods (those are safe)
-
-Structure of the generated prompt:
-1. Opening: "You are a thorough code reviewer for [tech stack]."
-2. JSON structure instruction (compact form above)
-3. "FLAG (in order of priority):" then CRITICAL / WARNING / INFO sections, each with stack-specific concrete examples
-4. "DO NOT FLAG:" section
-5. "When a ticket is provided, verify the change matches the ticket's stated scope."
-6. ANTI-SILENCE NUDGE — end with: "If genuinely no issues, return {\\"issues\\":[]} — but most non-trivial PRs have at least one warning or info."
-
-IMPORTANT RULES:
-- The headline must be "thorough", never "FLAG ONLY"
-- Each tier needs at least 4 concrete, stack-specific examples (not generic advice)
-- The anti-silence nudge at the end is REQUIRED — without it the model under-reports
-- Security issues are always critical, type-quality issues are info at most
-- Keep the whole prompt under 600 words"""
-
-    user_prompt = f"""Generate a strict code review prompt for this tech stack:
-
-{tech_stack}
-
-Make it specific to this stack's common security vulnerabilities, runtime bugs, and performance issues.
-Remember: security issues (exposed secrets, auth bypasses, injections) must always be critical severity."""
-
-    # Configurable so the button keeps working if gpt-4o access is missing
-    # or the model is retired. Not used for reviews themselves.
-    model = (load_config().get("ai") or {}).get("prompt_generator_model", "gpt-4o")
-
-    try:
-        response = openai_client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0.3,
-            max_tokens=1500
-        )
-
-        generated_prompt = response.choices[0].message.content.strip()
-        logger.info(f"Generated prompt for stack: {tech_stack}")
-
-        return generated_prompt
-
-    except Exception as e:
-        logger.error(f"Failed to generate prompt: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Failed to generate prompt: {str(e)}")
-
-
-# ============================================================================
-# API ENDPOINTS
+# DASHBOARD
 # ============================================================================
 
 @app.get("/")
-async def root():
+def root():
     """Health check"""
     return {"status": "ok", "service": "FikaCheck Control Panel"}
 
 
 @app.get("/api/dashboard")
-async def get_dashboard() -> DashboardStats:
-    """Get 30-day dashboard stats"""
-    return get_30day_stats()
+def get_dashboard(days: int = 30) -> dict:
+    """Totals for the last `days` days, or for all time with days=0."""
+    return {"days": days, **summarize(metrics.reviews(days if days > 0 else None))}
 
 
 @app.get("/api/repos")
-async def list_repos() -> List[dict]:
-    """List all repositories with stats"""
-    config = load_config()
-    repo_stats = get_repo_stats()
-
-    # Merge config with stats
-    stats_map = {s.slug: s for s in repo_stats}
-
-    repos = []
-    for repo in config.get("repositories", []):
-        stats = stats_map.get(repo["slug"])
-        repos.append({
-            **repo,
-            "stats": {
-                "prs_reviewed": stats.prs_reviewed if stats else 0,
-                "issues_found": stats.issues_found if stats else 0,
-                "cost_usd": stats.cost_usd if stats else 0.0
-            }
-        })
-
-    return repos
+def list_repos(days: int = 30) -> List[dict]:
+    """All repositories with their numbers"""
+    by_repo: Dict[str, List[dict]] = {}
+    for entry in metrics.reviews(days if days > 0 else None):
+        by_repo.setdefault(entry.get("repo"), []).append(entry)
+    return [
+        {**repo, "stats": summarize(by_repo.get(repo.get("slug"), []))}
+        for repo in load_raw_config()["repositories"]
+    ]
 
 
-@app.get("/api/repos/{slug:path}")
-async def get_repo(slug: str) -> dict:
-    """Get single repository config"""
-    config = load_config()
+@app.get("/api/reviews")
+def list_reviews(repo: Optional[str] = None, days: int = 30, limit: int = 100) -> List[dict]:
+    """Individual reviews, newest first"""
+    providers = {r.get("slug"): r.get("provider") for r in load_raw_config()["repositories"]}
+    entries = [
+        e for e in metrics.reviews(days if days > 0 else None) if repo is None or e.get("repo") == repo
+    ]
+    return [
+        {
+            "repo": e.get("repo"),
+            "pr_id": e.get("pr_id"),
+            "title": e.get("title") or "",
+            "commit": (e.get("commit") or "")[:7],
+            "timestamp": e.get("timestamp"),
+            "ok": is_completed(e),
+            "comments": e.get("comments") or 0,
+            "findings": e.get("findings") or {},
+            "model": e.get("model") or "",
+            "cost_usd": round(review_cost_usd(e), 4),
+            "url": pull_request_url(providers.get(e.get("repo")), e.get("repo"), e.get("pr_id")),
+        }
+        for e in reversed(entries[-max(1, min(limit, 500)):])
+    ]
 
-    for repo in config.get("repositories", []):
-        if repo["slug"] == slug:
-            return repo
 
-    raise HTTPException(status_code=404, detail="Repository not found")
+def pull_request_url(provider: Optional[str], slug: Optional[str], pr_id: Optional[int]) -> Optional[str]:
+    """A link to the PR, or None if the address can't be worked out."""
+    if not slug or not pr_id:
+        return None
+    git = with_defaults(load_raw_config())["git"]
+    provider = provider or git.get("default_provider")
+    settings = git.get(provider or "") or {}
+    base = (settings.get("base_url") or "").rstrip("/")
+    if provider == "github":
+        owner = env("GITHUB_OWNER") or settings.get("owner")
+        site = base.removesuffix("/api/v3") if base and "api.github.com" not in base else "https://github.com"
+        path = "pull"
+    elif provider == "gitlab":
+        owner = env("GITLAB_NAMESPACE") or settings.get("namespace")
+        site, path = base or "https://gitlab.com", "-/merge_requests"
+    elif provider == "bitbucket":
+        owner = env("BITBUCKET_WORKSPACE") or settings.get("workspace")
+        site, path = "https://bitbucket.org", "pull-requests"
+    else:
+        return None
+    if "/" not in slug:
+        if not owner:
+            return None
+        slug = f"{owner}/{slug}"
+    return f"{site}/{slug}/{path}/{pr_id}"
 
+
+# ============================================================================
+# REPOSITORIES
+# ============================================================================
 
 @app.post("/api/repos")
-async def add_repo(repo: RepoConfig) -> dict:
+def add_repo(repo: RepoConfig) -> dict:
     """Add new repository"""
-    config = load_config()
-
-    # Check if slug already exists
-    for existing_repo in config.get("repositories", []):
-        if existing_repo["slug"] == repo.slug:
-            raise HTTPException(status_code=400, detail="Repository slug already exists")
-
-    # Add new repo
+    config = load_raw_config()
+    if any(existing.get("slug") == repo.slug for existing in config["repositories"]):
+        raise HTTPException(status_code=400, detail="Repository slug already exists")
     config["repositories"].append(repo.model_dump())
     save_config(config)
-
     logger.info(f"Added repository: {repo.slug}")
     return {"status": "ok", "repo": repo.model_dump()}
 
 
 @app.put("/api/repos/{slug:path}")
-async def update_repo(slug: str, repo: RepoConfig) -> dict:
-    """Update existing repository"""
-    config = load_config()
-
-    for i, existing_repo in enumerate(config.get("repositories", [])):
-        if existing_repo["slug"] == slug:
-            # Update repo (but keep original slug)
-            updated = repo.model_dump()
-            updated["slug"] = slug  # Don't allow slug changes
-            config["repositories"][i] = updated
-            save_config(config)
-
-            logger.info(f"Updated repository: {slug}")
-            return {"status": "ok", "repo": updated}
-
-    raise HTTPException(status_code=404, detail="Repository not found")
+def update_repo(slug: str, repo: RepoConfig) -> dict:
+    """
+    Update a repository. Only the fields that were sent change, so settings
+    the panel doesn't know about survive. The slug can't be changed.
+    """
+    config = load_raw_config()
+    i = find_repo(config, slug)
+    updated = {**config["repositories"][i], **repo.model_dump(exclude_unset=True), "slug": slug}
+    config["repositories"][i] = updated
+    save_config(config)
+    logger.info(f"Updated repository: {slug}")
+    return {"status": "ok", "repo": updated}
 
 
 @app.delete("/api/repos/{slug:path}")
-async def delete_repo(slug: str) -> dict:
-    """Delete repository"""
-    config = load_config()
-
-    original_count = len(config["repositories"])
-    config["repositories"] = [r for r in config["repositories"] if r["slug"] != slug]
-
-    if len(config["repositories"]) == original_count:
-        raise HTTPException(status_code=404, detail="Repository not found")
-
+def delete_repo(slug: str) -> dict:
+    """Remove a repository from the configuration"""
+    config = load_raw_config()
+    del config["repositories"][find_repo(config, slug)]
     save_config(config)
     logger.info(f"Deleted repository: {slug}")
-
     return {"status": "ok", "deleted": slug}
 
 
+# ============================================================================
+# AI MODEL
+# ============================================================================
+
+def _current_ai() -> AISettings:
+    return ai_settings(with_defaults(load_raw_config()))
+
+
+def _describe(model: str, overrides: Dict[str, Any]) -> dict:
+    price = find_price(model, overrides)
+    return {
+        "model": model,
+        "input_usd": price.input if price else None,
+        "output_usd": price.output if price else None,
+    }
+
+
+@app.get("/api/ai")
+def get_ai() -> dict:
+    """The model in use and the ones to choose from. Keys are never returned."""
+    settings = _current_ai()
+    choices = {vendor: list(models) for vendor, models in MODEL_CHOICES.items()}
+    if settings.model not in choices[settings.provider]:
+        choices[settings.provider].insert(0, settings.model)
+    return {
+        "provider": settings.provider,
+        "model": settings.model,
+        "effort": settings.effort,
+        "providers": [
+            {
+                "provider": vendor,
+                "default_model": DEFAULT_MODELS[vendor],
+                "has_key": bool(env(API_KEY_VARS[vendor])),
+                "key_variable": API_KEY_VARS[vendor],
+                "models": [_describe(m, settings.prices) for m in models],
+            }
+            for vendor, models in choices.items()
+        ],
+    }
+
+
+@app.put("/api/ai")
+def set_ai(choice: AIChoice) -> dict:
+    """Switch model. The reviewer picks it up at its next poll."""
+    key = API_KEY_VARS[choice.provider]
+    if not env(key):
+        raise HTTPException(status_code=400, detail=f"Set {key} in .env and restart first")
+    config = load_raw_config()
+    config["ai"] = {**(config.get("ai") or {}), **choice.model_dump()}
+    save_config(config)
+    logger.info(f"Model changed to {choice.provider}/{choice.model}")
+    return get_ai()
+
+
 @app.post("/api/generate-prompt")
-async def generate_prompt(request: GeneratePromptRequest) -> dict:
-    """Generate custom review prompt from tech stack"""
-    custom_prompt = generate_custom_prompt(request.tech_stack)
-    return {"custom_prompt": custom_prompt}
+def generate_prompt(request: GeneratePromptRequest) -> dict:
+    """Write review instructions for a tech stack, with the configured vendor"""
+    settings = _current_ai()
+    try:
+        backend = create_backend(
+            AISettings(settings.provider, settings.prompt_generator_model, "low", 8000, prices=settings.prices)
+        )
+        turn = backend.complete(GENERATOR_PROMPT, f"Tech stack: {request.tech_stack}")
+    except LLMError as e:
+        logger.error(f"Failed to generate prompt: {e}")
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    if turn.stop != "done" or not turn.text.strip():
+        raise HTTPException(status_code=502, detail="The model gave no usable answer, try again")
+    return {"custom_prompt": turn.text.strip()}
 
 
 # ============================================================================
-# REVIEWER CONTROL (Play / Pause)
+# REVIEWER CONTROL
 # ============================================================================
 
 @app.get("/api/reviewer/status")
-async def reviewer_status() -> dict:
+def reviewer_status() -> dict:
+    """Whether it runs, what is wrong, and what has been spent"""
     paused = is_paused()
-    return {"paused": paused, "status": "paused" if paused else "running"}
+    return {
+        "paused": paused,
+        "status": "paused" if paused else "running",
+        **read_status(),
+        "budget": budget.overview(with_defaults(load_raw_config()), metrics),
+    }
 
 
 @app.post("/api/reviewer/start")
-async def reviewer_start() -> dict:
+def reviewer_start() -> dict:
     set_paused(False)
     logger.info("Reviewer started via Control Panel")
     return {"status": "running", "paused": False}
 
 
 @app.post("/api/reviewer/pause")
-async def reviewer_pause() -> dict:
+def reviewer_pause() -> dict:
     set_paused(True)
     logger.info("Reviewer paused via Control Panel")
     return {"status": "paused", "paused": True}
 
-
-# ============================================================================
-# MAIN
-# ============================================================================
 
 if __name__ == "__main__":
     import uvicorn

@@ -1,8 +1,11 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import Dashboard from './Dashboard';
-import RepoStats from './RepoStats';
+import Activity from './Activity';
+import ModelModal from './ModelModal';
+import Notices from './Notices';
 import RepoList from './RepoList';
 import AddRepoModal from './AddRepoModal';
+import ReviewsModal from './ReviewsModal';
 import { apiFetch, setPanelPassword } from './api';
 import './App.css';
 
@@ -12,7 +15,12 @@ function App() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingRepo, setEditingRepo] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [reviewerPaused, setReviewerPaused] = useState(true);
+  const [status, setStatus] = useState(null);
+  const [loadError, setLoadError] = useState('');
+  const [days, setDays] = useState(30);
+  const [showModel, setShowModel] = useState(false);
+  // null = closed, {} = all repositories, {repo} = one of them
+  const [reviewsFor, setReviewsFor] = useState(null);
   const [reviewerLoading, setReviewerLoading] = useState(false);
   const [needsLogin, setNeedsLogin] = useState(false);
   const [pwInput, setPwInput] = useState('');
@@ -32,34 +40,39 @@ function App() {
 
   const toggleTheme = () => setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
 
+  const reviewerPaused = status?.paused ?? true;
+
   // Returns true on success, false when the panel password is missing/wrong
   const loadAll = useCallback(async () => {
-    setLoading(true);
     try {
-      const [reposRes, dashRes, statusRes] = await Promise.all([
-        apiFetch('/repos'),
-        apiFetch('/dashboard'),
+      const [repoList, totals, reviewer] = await Promise.all([
+        apiFetch(`/repos?days=${days}`),
+        apiFetch(`/dashboard?days=${days}`),
         apiFetch('/reviewer/status')
       ]);
-      setRepos(await reposRes.json());
-      setDashboard(await dashRes.json());
-      setReviewerPaused((await statusRes.json()).paused);
+      setRepos(repoList);
+      setDashboard(totals);
+      setStatus(reviewer);
       setNeedsLogin(false);
+      setLoadError('');
       return true;
     } catch (error) {
       if (error.status === 401) {
         setNeedsLogin(true);
       } else {
-        console.error('Failed to fetch data:', error);
+        setLoadError(error.message);
       }
       return false;
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [days]);
 
+  // Refreshed every minute, so that problems show up on a panel left open
   useEffect(() => {
     loadAll();
+    const timer = setInterval(loadAll, 60000);
+    return () => clearInterval(timer);
   }, [loadAll]);
 
   const fetchData = loadAll;
@@ -91,8 +104,8 @@ function App() {
     setReviewerLoading(true);
     try {
       const endpoint = reviewerPaused ? 'start' : 'pause';
-      const res = await apiFetch(`/reviewer/${endpoint}`, { method: 'POST' });
-      setReviewerPaused((await res.json()).paused);
+      const { paused } = await apiFetch(`/reviewer/${endpoint}`, { method: 'POST' });
+      setStatus((s) => ({ ...s, paused }));
     } catch (error) {
       handleAuthError(error, 'toggle reviewer');
     } finally {
@@ -123,11 +136,10 @@ function App() {
 
   const handleToggleEnabled = async (repo) => {
     try {
-      const updated = { ...repo, enabled: !repo.enabled };
-      await apiFetch(`/repos/${encodeURIComponent(repo.slug)}`, {
+      const { name, slug, provider, enabled } = repo;
+      await apiFetch(`/repos/${encodeURIComponent(slug)}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updated)
+        json: { name: name || slug, slug, provider, enabled: !enabled }
       });
       await fetchData();
     } catch (error) {
@@ -144,8 +156,7 @@ function App() {
 
       await apiFetch(url, {
         method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(repoData)
+        json: repoData
       });
 
       setShowAddModal(false);
@@ -215,6 +226,7 @@ function App() {
               ? '▶ Start'
               : '⏸ Pause'}
           </button>
+          <button className="btn btn-sm" onClick={() => setShowModel(true)}>🤖 AI model</button>
           <button
             className="theme-toggle"
             onClick={toggleTheme}
@@ -227,7 +239,11 @@ function App() {
       </header>
 
       <main className="main">
-        <Dashboard stats={dashboard} />
+        {loadError && (
+          <div className="problems" role="alert">The panel could not load: {loadError}</div>
+        )}
+        <Notices status={status} />
+        <Dashboard stats={dashboard} days={days} onDays={setDays} onShowReviews={() => setReviewsFor({})} />
 
         <RepoList
           repos={repos}
@@ -237,9 +253,18 @@ function App() {
           onToggleEnabled={handleToggleEnabled}
         />
 
-        <RepoStats repos={repos} />
+        <Activity repos={repos} onShowReviews={(repo) => setReviewsFor({ repo })} />
       </main>
 
+      {reviewsFor && (
+        <ReviewsModal repo={reviewsFor.repo} days={days} onClose={() => setReviewsFor(null)} />
+      )}
+      {showModel && (
+        <ModelModal
+          onClose={() => setShowModel(false)}
+          onSaved={() => { setShowModel(false); loadAll(); }}
+        />
+      )}
       {showAddModal && (
         <AddRepoModal
           repo={editingRepo}
