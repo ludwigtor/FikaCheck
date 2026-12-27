@@ -1,0 +1,45 @@
+name: FikaCheck
+description: AI code review of a pull request, usable as a required check
+branding:
+  icon: coffee
+  color: orange
+
+inputs:
+  anthropic-api-key:
+    description: Key for reviewing with Claude. One of the two keys is needed.
+    default: ""
+  openai-api-key:
+    description: Key for reviewing with an OpenAI model
+    default: ""
+  model:
+    description: Model name. Default is FikaCheck's default for the vendor whose key is given.
+    default: ""
+  effort:
+    description: low, medium, high, xhigh or max
+    default: ""
+  fail-on:
+    description: Findings that make the check fail. critical, warning (includes critical) or never
+    default: critical
+  github-token:
+    description: Token for reading the code and commenting
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+    - shell: bash
+      working-directory: ${{ github.action_path }}
+      run: pip install --quiet --disable-pip-version-check -r requirements.txt
+    - shell: bash
+      working-directory: ${{ github.action_path }}
+      run: python -m src.action
+      env:
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        OPENAI_API_KEY: ${{ inputs.openai-api-key }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        FIKACHECK_MODEL: ${{ inputs.model }}
+        FIKACHECK_EFFORT: ${{ inputs.effort }}
+        FIKACHECK_FAIL_ON: ${{ inputs.fail-on }}
