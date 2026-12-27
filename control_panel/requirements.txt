@@ -1,7 +1,8 @@
-fastapi==0.109.0
-uvicorn==0.27.0
-pyyaml==6.0.2
-openai==1.66.0
-loguru==0.7.3
-pydantic==2.10.6
-requests==2.32.3
+anthropic==2.25.0
+fastapi==0.169.0
+loguru==0.8.0
+openai==3.76.1
+pydantic==2.14.4
+python-dotenv==1.2.5
+PyYAML==6.0.5
+uvicorn==0.58.0

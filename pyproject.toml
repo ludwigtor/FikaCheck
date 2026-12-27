@@ -1,0 +1,16 @@
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP032"]
+# Long lines are left to judgement: prompts and messages read better unbroken
+ignore = ["E501", "B904"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/demo.py" = ["W293"]  # a diff has blank lines that start with a space
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

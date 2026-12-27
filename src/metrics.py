@@ -1,199 +1,182 @@
 """
-Metrics Tracking for FikaCheck
+Review and indexing history, one JSON object per line under metrics/.
 
-Tracks review activity, costs, and findings for the dashboard.
-Exports to JSONL files under metrics/.
+The control panel builds its numbers from these files, and the budget reads
+the spending from them, so they are the one record of what has happened.
 """
 
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, Iterator, List, Optional
 
 from loguru import logger
 
-# Pricing in USD per 1M tokens. Defaults match gpt-5.1-codex-mini.
-# Update if you change the model in config.yaml.
-PRICE_INPUT_PER_1M_USD = 0.25
-PRICE_OUTPUT_PER_1M_USD = 2.00
-# Embedding model used by OpenAI Vector Stores (text-embedding-3-small).
-PRICE_EMBEDDING_PER_1M_USD = 0.02
-# Fallback split when an old log entry lacks input/output breakout.
-INPUT_TOKEN_RATIO = 0.7
-# Average human review time saved per PR, used for the dashboard estimate.
-MINUTES_SAVED_PER_PR = 12
+from src.pricing import EMBEDDING_PER_MILLION
+
+# Reading speed for careful review, in changed lines per hour. The usual
+# recommendation is 200 to 500 lines per hour.
+REVIEW_LINES_PER_HOUR = 400
+MIN_MINUTES, MAX_MINUTES = 2, 60
+# For entries from earlier versions, which did not record the size
+DEFAULT_MINUTES = 12
+
+# What earlier versions paid per million tokens (gpt-5.1-codex-mini)
+_OLD_INPUT, _OLD_OUTPUT = 0.25, 2.00
 
 
 def read_jsonl(path) -> List[dict]:
-    """
-    Read a JSONL file, skipping corrupt lines instead of discarding the
-    whole file — one torn write must not wipe a day's metrics.
-    """
+    """Read a JSONL file, skipping damaged lines instead of losing the day."""
     path = Path(path)
-    if not path.exists():
-        return []
     entries = []
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             for line in f:
-                line = line.strip()
-                if not line:
+                if not line.strip():
                     continue
                 try:
-                    entries.append(json.loads(line))
-                except json.JSONDecodeError:
-                    logger.warning(f"Skipping corrupt line in {path}")
-    except Exception as e:
+                    entry = json.loads(line)
+                except ValueError:
+                    entry = None
+                if isinstance(entry, dict):
+                    entries.append(entry)
+                else:
+                    logger.warning(f"Skipping damaged line in {path}")
+    except FileNotFoundError:
+        pass
+    except OSError as e:
         logger.error(f"Failed to read {path}: {e}")
     return entries
 
 
-def review_cost_usd(review: dict) -> float:
-    """Compute USD cost for one review log entry, with backward-compat fallback."""
-    in_t = review.get("input_tokens", 0) or 0
-    out_t = review.get("output_tokens", 0) or 0
-    if in_t == 0 and out_t == 0:
-        total = review.get("tokens", 0) or 0
-        in_t = int(total * INPUT_TOKEN_RATIO)
-        out_t = total - in_t
-    return (in_t * PRICE_INPUT_PER_1M_USD + out_t * PRICE_OUTPUT_PER_1M_USD) / 1_000_000
+def review_cost_usd(entry: dict) -> float:
+    """Cost of one review. It is recorded at the time; older entries lack it."""
+    if entry.get("cost_usd") is not None:
+        return float(entry["cost_usd"])
+    input_tokens = entry.get("input_tokens") or 0
+    output_tokens = entry.get("output_tokens") or 0
+    if not input_tokens and not output_tokens:
+        input_tokens = int((entry.get("tokens") or 0) * 0.7)
+        output_tokens = (entry.get("tokens") or 0) - input_tokens
+    return (input_tokens * _OLD_INPUT + output_tokens * _OLD_OUTPUT) / 1_000_000
 
 
-class MetricsTracker:
-    """Track and export review activity metrics"""
+def indexing_cost_usd(entry: dict) -> float:
+    return (entry.get("estimated_tokens") or 0) * EMBEDDING_PER_MILLION / 1_000_000
 
-    def __init__(self, metrics_dir: str = "metrics"):
-        self.metrics_dir = Path(metrics_dir)
-        self.metrics_dir.mkdir(exist_ok=True)
 
-        self.session_start = datetime.now()
-        self.reviews_this_session = 0
-        self.comments_this_session = 0
-        self.tokens_this_session = 0
+def minutes_saved(entry: dict) -> float:
+    lines = entry.get("lines_changed")
+    if not lines:
+        return DEFAULT_MINUTES
+    return min(MAX_MINUTES, max(MIN_MINUTES, lines * 60 / REVIEW_LINES_PER_HOUR))
 
-    def record_review(
-        self,
-        repo_slug: str,
-        pr_id: int,
-        comment_count: int,
-        tokens_used: int,
-        input_tokens: int = 0,
-        output_tokens: int = 0,
-        reasoning_tokens: int = 0,
-    ):
-        """Record a completed review"""
-        self.reviews_this_session += 1
-        self.comments_this_session += comment_count
-        self.tokens_this_session += tokens_used
 
-        self._append_to_daily_log({
-            "timestamp": datetime.now().isoformat(),
-            "repo": repo_slug,
-            "pr_id": pr_id,
-            "comments": comment_count,
-            "tokens": tokens_used,
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "reasoning_tokens": reasoning_tokens,
-        })
+def is_completed(entry: dict) -> bool:
+    return entry.get("status", "success") == "success"
 
-    def _append_to_daily_log(self, entry: dict):
-        """Append review entry to today's log file"""
-        today = datetime.now().strftime("%Y-%m-%d")
-        log_file = self.metrics_dir / f"reviews_{today}.jsonl"
 
+class Metrics:
+    def __init__(self, folder="metrics", read_only: bool = False):
+        self.read_only = read_only
+        self.folder = Path(folder)
+
+    # -- writing -----------------------------------------------------------
+
+    def _append(self, kind: str, entry: Dict[str, Any]) -> None:
+        if self.read_only:
+            return
+        now = datetime.now()
         try:
-            with open(log_file, "a") as f:
-                f.write(json.dumps(entry) + "\n")
-        except Exception as e:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            with open(self.folder / f"{kind}_{now:%Y-%m-%d}.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": now.isoformat(), **entry}, ensure_ascii=False) + "\n")
+        except OSError as e:
             logger.error(f"Failed to write metrics: {e}")
 
-    def _indexing_cost_usd(self, date: str) -> float:
-        """Embedding cost from indexing events on a given date."""
-        idx_file = self.metrics_dir / f"indexing_{date}.jsonl"
-        cost = 0.0
-        for ev in read_jsonl(idx_file):
-            tokens = ev.get("estimated_tokens") or 0
-            cost += (tokens * PRICE_EMBEDDING_PER_1M_USD) / 1_000_000
-        return cost
-
-    def export_daily_summary(self) -> dict:
-        """Export summary for today. Returns dict used for dashboard/reporting."""
-        today = datetime.now().strftime("%Y-%m-%d")
-        reviews = self._read_daily_reviews(today)
-
-        total_reviews = len(reviews)
-        total_comments = sum(r.get("comments", 0) for r in reviews)
-        total_tokens = sum(r.get("tokens", 0) for r in reviews)
-
-        cost_usd = sum(review_cost_usd(r) for r in reviews)
-        cost_usd += self._indexing_cost_usd(today)
-
-        hours_saved = (total_reviews * MINUTES_SAVED_PER_PR) / 60
-
-        summary = {
-            "date": today,
-            "prs_reviewed": total_reviews,
-            "issues_found": total_comments,
-            "cost_usd": round(cost_usd, 2),
-            "hours_saved_estimate": round(hours_saved, 1),
-            "total_tokens": total_tokens,
-        }
-
-        summary_file = self.metrics_dir / f"summary_{today}.json"
-        with open(summary_file, "w") as f:
-            json.dump(summary, f, indent=2)
-
-        logger.info(
-            f"Daily summary: {total_reviews} PRs, ${cost_usd:.2f} cost, {hours_saved:.1f}h saved"
-        )
-
-        return summary
-
-    def _read_daily_reviews(self, date: str) -> List[dict]:
-        """Read all reviews for a given date"""
-        return read_jsonl(self.metrics_dir / f"reviews_{date}.jsonl")
-
-    def get_30day_summary(self) -> dict:
+    def record_review(self, slug: str, pr, result, comments: int, status: Optional[str] = None) -> None:
         """
-        Get summary for last 30 days.
-
-        Reads the raw reviews_*.jsonl event logs directly so today's reviews
-        show up immediately.
+        Log a review, failed ones included: they cost money too.
         """
-        total_reviews = 0
-        total_comments = 0
-        cost_usd = 0.0
+        findings: Dict[str, int] = {}
+        for issue in result.issues:
+            for key in (f"severity:{issue.severity}", f"category:{issue.category}"):
+                findings[key] = findings.get(key, 0) + 1
+        self._append("reviews", {
+            "repo": slug,
+            "pr_id": pr.id,
+            "title": pr.title,
+            "commit": pr.source_commit,
+            "status": status or result.status,
+            "comments": comments,
+            "findings": findings,
+            "files_changed": result.files_changed,
+            "lines_changed": result.lines_changed,
+            "model": result.model,
+            "lookups": result.lookups,
+            "tokens": result.tokens_used,
+            "input_tokens": result.input_tokens,
+            "cached_tokens": result.cached_tokens,
+            "output_tokens": result.output_tokens,
+            "reasoning_tokens": result.reasoning_tokens,
+            "cost_usd": result.cost_usd,
+        })
 
-        for i in range(30):
-            date = (datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d")
-            for review in self._read_daily_reviews(date):
-                total_reviews += 1
-                total_comments += review.get("comments", 0)
-                cost_usd += review_cost_usd(review)
-            cost_usd += self._indexing_cost_usd(date)
+    def record_indexing(self, slug: str, branch: str, files: int, characters: int) -> None:
+        self._append("indexing", {
+            "repo": slug,
+            "branch": branch,
+            "files": files,
+            "chars": characters,
+            "estimated_tokens": characters // 4,
+        })
 
-        hours_saved = (total_reviews * MINUTES_SAVED_PER_PR) / 60
+    # -- reading -----------------------------------------------------------
 
-        return {
-            "period": "last_30_days",
-            "prs_reviewed": total_reviews,
-            "issues_found": total_comments,
-            "total_cost_usd": round(cost_usd, 2),
-            "hours_saved_estimate": round(hours_saved, 1),
-        }
+    def _entries(self, kind: str, days: Optional[int]) -> Iterator[dict]:
+        if days is None:
+            for path in sorted(self.folder.glob(f"{kind}_*.jsonl")):
+                yield from read_jsonl(path)
+            return
+        today = datetime.now()
+        for back in range(days - 1, -1, -1):
+            yield from read_jsonl(self.folder / f"{kind}_{today - timedelta(days=back):%Y-%m-%d}.jsonl")
 
-    def print_executive_summary(self):
-        """Print executive summary to console"""
-        summary = self.get_30day_summary()
+    def reviews(self, days: Optional[int] = None) -> List[dict]:
+        """Every logged review, oldest first. days=1 is today, None is everything."""
+        return list(self._entries("reviews", days))
 
-        print("\n" + "─" * 61)
-        print("  FIKACHECK — AI CODE REVIEWER")
-        print("  Last 30 Days")
-        print("─" * 61)
-        print()
-        print(f"  📊 {summary['prs_reviewed']} PRs Reviewed    💰 ${summary['total_cost_usd']} Cost")
-        print(f"  🐛 {summary['issues_found']} Issues Found     ⏱️  {summary['hours_saved_estimate']} Hours Saved*")
-        print()
-        print(f"  *Estimated: {MINUTES_SAVED_PER_PR}min avg review time per PR")
-        print("─" * 61 + "\n")
+    def indexing(self, days: Optional[int] = None) -> List[dict]:
+        return list(self._entries("indexing", days))
+
+    def spent_usd(self, days: Optional[int] = None) -> float:
+        return sum(map(review_cost_usd, self.reviews(days))) + sum(map(indexing_cost_usd, self.indexing(days)))
+
+    def spent_this_month_usd(self) -> float:
+        return self.spent_usd(days=datetime.now().day)
+
+    def reviews_in_last_hour(self) -> int:
+        since = (datetime.now() - timedelta(hours=1)).isoformat()
+        return sum(1 for entry in self.reviews(days=2) if entry.get("timestamp", "") >= since)
+
+
+def summarize(reviews: List[dict]) -> Dict[str, Any]:
+    """The numbers shown in the control panel for a set of log entries."""
+    done = [entry for entry in reviews if is_completed(entry)]
+    severity: Dict[str, int] = {}
+    category: Dict[str, int] = {}
+    for entry in done:
+        for key, count in (entry.get("findings") or {}).items():
+            kind, _, name = key.partition(":")
+            target = severity if kind == "severity" else category
+            target[name] = target.get(name, 0) + count
+    return {
+        "prs_reviewed": len({(e.get("repo"), e.get("pr_id")) for e in done}),
+        "reviews": len(done),
+        "failed": len(reviews) - len(done),
+        "issues_found": sum(entry.get("comments") or 0 for entry in done),
+        "hours_saved_estimate": round(sum(map(minutes_saved, done)) / 60, 1),
+        "cost_usd": round(sum(map(review_cost_usd, reviews)), 2),
+        "by_severity": severity,
+        "by_category": category,
+    }

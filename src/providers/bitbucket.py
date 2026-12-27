@@ -9,7 +9,7 @@ from loguru import logger
 from requests.auth import HTTPBasicAuth
 
 from src.models import PRInfo
-from src.providers.base import GitProvider
+from src.providers.base import ChangesSince, GitProvider, quote_path
 
 
 class BitbucketProvider(GitProvider):
@@ -34,7 +34,9 @@ class BitbucketProvider(GitProvider):
             raise ValueError("BITBUCKET_ACCESS_TOKEN environment variable not set")
 
         self.auth = HTTPBasicAuth(username, token)
-        self.headers = {"Content-Type": "application/json"}
+        # No fixed Content-Type: Bitbucket answers 400 to a request that
+        # announces JSON but has no body, like the approve call.
+        self.headers: Dict[str, str] = {}
 
         logger.info(f"Bitbucket provider initialized for workspace: {self.workspace}")
 
@@ -42,12 +44,7 @@ class BitbucketProvider(GitProvider):
     # Pull requests
     # ------------------------------------------------------------------
 
-    # An incomplete PR list is not just a review gap: state cleanup would
-    # drop the missing PRs and re-review them at the same SHA. Paginate,
-    # with a sanity cap.
-    _MAX_PRS = 200
-
-    def get_open_pull_requests(self, repo_slug: str) -> List[PRInfo]:
+    def get_open_pull_requests(self, repo_slug: str) -> Optional[List[PRInfo]]:
         try:
             url = f"{self.base_url}/repositories/{self.workspace}/{repo_slug}/pullrequests"
             params = {"q": 'state="OPEN"', "pagelen": 50}
@@ -61,22 +58,69 @@ class BitbucketProvider(GitProvider):
                 url = data.get("next")
                 params = None  # the next-URL already carries the query
 
-            logger.info(f"Found {len(prs)} PRs in {repo_slug}")
+            self.last_error = None
             return prs
 
         except Exception as e:
-            logger.error(f"Error fetching PRs for {repo_slug}: {e}", exc_info=True)
+            self.last_error = self._explain(e)
+            logger.error(f"Error fetching PRs for {repo_slug}: {self.last_error}")
             return None  # None = API error; [] = genuinely no open PRs
 
-    def get_pull_request_diff(self, repo_slug: str, pr_id: int) -> str:
+    def get_pull_request_diff(self, repo_slug: str, pr_id: int) -> Optional[str]:
         try:
             url = f"{self.base_url}/repositories/{self.workspace}/{repo_slug}/pullrequests/{pr_id}/diff"
             response = self._request("GET", url, timeout=30)
             response.raise_for_status()
-            return response.text
+            return self._text(response)
         except Exception as e:
-            logger.error(f"Error fetching diff for PR #{pr_id}: {e}")
-            return ""
+            logger.error(f"Error fetching diff for PR #{pr_id}: {self._explain(e)}")
+            return None
+
+    def get_changes_since(self, repo_slug: str, base_sha: str, head_sha: str) -> ChangesSince:
+        repo = f"{self.base_url}/repositories/{self.workspace}/{repo_slug}"
+        try:
+            response = self._request("GET", f"{repo}/merge-base/{head_sha}..{base_sha}")
+            # Pull requests may list a shortened hash
+            found = response.json().get("hash", "") if response.ok else ""
+            if not found or not found.startswith(base_sha):
+                return ChangesSince("unknown")
+
+            merged, url = False, f"{repo}/commits/{head_sha}"
+            params: Optional[Dict[str, Any]] = {"exclude": base_sha, "pagelen": 100}
+            for _ in range(5):
+                data = self._get_json(url, params=params)
+                merged = merged or any(len(c.get("parents") or []) > 1 for c in data.get("values", []))
+                url, params = data.get("next"), None
+                if not url:
+                    break
+            else:
+                return ChangesSince("unknown")
+
+            # Bitbucket's order is the reverse of `git diff`: new..old
+            response = self._request(
+                "GET", f"{repo}/diff/{head_sha}..{base_sha}", params={"topic": "false"}, timeout=30
+            )
+            response.raise_for_status()
+            return ChangesSince("merged" if merged else "linear", self._text(response))
+        except Exception as e:
+            logger.warning(f"Could not compare commits in {repo_slug}: {self._explain(e)}")
+            return ChangesSince("unknown")
+
+    def get_branch_head(self, repo_slug: str, branch: str) -> Optional[str]:
+        try:
+            url = (
+                f"{self.base_url}/repositories/{self.workspace}/{repo_slug}"
+                f"/refs/branches/{quote_path(branch)}"
+            )
+            return self._get_json(url)["target"]["hash"]
+        except Exception as e:
+            logger.warning(f"Could not read branch {branch} in {repo_slug}: {self._explain(e)}")
+            return None
+
+    def download_archive(self, repo_slug: str, ref: str) -> Optional[bytes]:
+        # Archives are served by the website, not by the API
+        site = self.base_url.replace("://api.", "://").removesuffix("/2.0")
+        return self._download(f"{site}/{self.workspace}/{repo_slug}/get/{quote_path(ref)}.zip")
 
     # ------------------------------------------------------------------
     # Repo-aware file access (used by agentic review and the indexer)
@@ -84,7 +128,7 @@ class BitbucketProvider(GitProvider):
 
     def get_file_content(self, repo_slug: str, file_path: str, ref: str = "HEAD") -> Optional[str]:
         try:
-            url = f"{self.base_url}/repositories/{self.workspace}/{repo_slug}/src/{ref}/{file_path}"
+            url = f"{self.base_url}/repositories/{self.workspace}/{repo_slug}/src/{ref}/{quote_path(file_path)}"
             response = self._request("GET", url, timeout=20)
 
             if response.status_code == 404:
@@ -92,7 +136,7 @@ class BitbucketProvider(GitProvider):
                 return None
 
             response.raise_for_status()
-            return response.text
+            return self._text(response)
 
         except Exception as e:
             logger.error(f"Error fetching file {file_path}: {e}")
@@ -102,7 +146,7 @@ class BitbucketProvider(GitProvider):
         self, repo_slug: str, dir_path: str = "", ref: str = "HEAD"
     ) -> Optional[List[Dict[str, Any]]]:
         try:
-            path = dir_path.rstrip("/")
+            path = quote_path(dir_path)
             url = f"{self.base_url}/repositories/{self.workspace}/{repo_slug}/src/{ref}/{path}"
             params = {"pagelen": 100}
 
@@ -155,6 +199,8 @@ class BitbucketProvider(GitProvider):
         line_number: int,
         comment: str,
         commit_sha: Optional[str] = None,
+        old_path: Optional[str] = None,
+        old_line: Optional[int] = None,
     ) -> bool:
         try:
             url = f"{self.base_url}/repositories/{self.workspace}/{repo_slug}/pullrequests/{pr_id}/comments"
@@ -167,7 +213,7 @@ class BitbucketProvider(GitProvider):
             logger.debug(f"Posted inline comment to {file_path}:{line_number}")
             return True
         except Exception as e:
-            logger.error(f"Error posting inline comment: {e}")
+            logger.warning(f"Inline comment not accepted: {self._explain(e)}")
             return False
 
     def post_comment(self, repo_slug: str, pr_id: int, comment: str) -> bool:
@@ -179,7 +225,7 @@ class BitbucketProvider(GitProvider):
             logger.debug(f"Posted comment to PR #{pr_id}")
             return True
         except Exception as e:
-            logger.error(f"Error posting comment: {e}")
+            logger.error(f"Error posting comment: {self._explain(e)}")
             return False
 
     def approve_pull_request(self, repo_slug: str, pr_id: int) -> bool:
@@ -190,7 +236,7 @@ class BitbucketProvider(GitProvider):
             logger.info(f"Approved PR #{pr_id} in {repo_slug}")
             return True
         except Exception as e:
-            logger.error(f"Error approving PR #{pr_id}: {e}")
+            logger.error(f"Error approving PR #{pr_id}: {self._explain(e)}")
             return False
 
     def test_connection(self) -> bool:
@@ -204,7 +250,8 @@ class BitbucketProvider(GitProvider):
             )
             return True
         except Exception as e:
-            logger.error(f"Bitbucket connection test failed: {e}")
+            self.last_error = self._explain(e)
+            logger.error(f"Bitbucket connection test failed: {self.last_error}")
             return False
 
     # ------------------------------------------------------------------

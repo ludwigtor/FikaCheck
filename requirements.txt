@@ -1,16 +1,8 @@
-# Core Dependencies
-pydantic==2.10.6
-
-# HTTP client
-requests==2.32.3
-
-# AI
-openai==1.66.0
-tiktoken==0.8.0
-
-# Configuration
-pyyaml==6.0.2
-python-dotenv==1.0.1
-
-# Logging
-loguru==0.7.3
+# Everything the reviewer needs. The control panel has its own list.
+anthropic==2.25.0
+loguru==0.8.0
+openai==3.76.1
+pydantic==2.14.4
+python-dotenv==1.2.5
+PyYAML==6.0.5
+requests==2.34.2

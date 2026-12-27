@@ -12,8 +12,9 @@ from typing import Any, Dict, List, Optional
 import requests
 from loguru import logger
 
+from src.diffs import build_file_diff
 from src.models import PRInfo
-from src.providers.base import GitProvider
+from src.providers.base import ChangesSince, GitProvider, quote_path
 
 
 class GitHubProvider(GitProvider):
@@ -39,7 +40,7 @@ class GitHubProvider(GitProvider):
         }
 
         logger.info(
-            f"GitHub provider initialized"
+            "GitHub provider initialized"
             + (f" (default owner: {self.owner})" if self.owner else "")
         )
 
@@ -70,12 +71,7 @@ class GitHubProvider(GitProvider):
     # Pull requests
     # ------------------------------------------------------------------
 
-    # An incomplete PR list is not just a review gap: state cleanup would
-    # drop the missing PRs and re-review them at the same SHA. Paginate,
-    # with a sanity cap.
-    _MAX_PRS = 200
-
-    def get_open_pull_requests(self, repo_slug: str) -> List[PRInfo]:
+    def get_open_pull_requests(self, repo_slug: str) -> Optional[List[PRInfo]]:
         try:
             url = f"{self.base_url}/repos/{self._repo_path(repo_slug)}/pulls"
             params = {"state": "open", "per_page": 100}
@@ -88,23 +84,79 @@ class GitHubProvider(GitProvider):
                 url = response.links.get("next", {}).get("url")
                 params = None  # the next-URL already carries the query
 
-            logger.info(f"Found {len(prs)} PRs in {repo_slug}")
+            self.last_error = None
             return prs
 
         except Exception as e:
-            logger.error(f"Error fetching PRs for {repo_slug}: {e}", exc_info=True)
+            self.last_error = self._explain(e)
+            logger.error(f"Error fetching PRs for {repo_slug}: {self.last_error}")
             return None  # None = API error; [] = genuinely no open PRs
 
-    def get_pull_request_diff(self, repo_slug: str, pr_id: int) -> str:
+    def get_pull_request_diff(self, repo_slug: str, pr_id: int) -> Optional[str]:
         try:
             url = f"{self.base_url}/repos/{self._repo_path(repo_slug)}/pulls/{pr_id}"
             headers = {**self.headers, "Accept": "application/vnd.github.diff"}
             response = self._request("GET", url, headers=headers, timeout=30)
+            if response.status_code == 406:  # over GitHub's limit for one diff
+                return self._diff_from_file_list(f"{url}/files")
             response.raise_for_status()
-            return response.text
+            return self._text(response)
         except Exception as e:
-            logger.error(f"Error fetching diff for PR #{pr_id}: {e}")
-            return ""
+            logger.error(f"Error fetching diff for PR #{pr_id}: {self._explain(e)}")
+            return None
+
+    def _diff_from_file_list(self, url: str) -> str:
+        """Put a very large diff together file by file. Lists up to 3000 files."""
+        chunks: List[str] = []
+        params: Optional[Dict[str, Any]] = {"per_page": 100}
+        while url:
+            response = self._request("GET", url, params=params, timeout=30)
+            response.raise_for_status()
+            for item in response.json():
+                patch = item.get("patch")
+                chunks.append(build_file_diff(
+                    item.get("previous_filename") or item["filename"], item["filename"], patch or "",
+                    # No patch despite changed lines: too large for GitHub to show
+                    omitted=patch is None and bool(item.get("changes")),
+                ))
+            url = response.links.get("next", {}).get("url")
+            params = None
+        return "".join(chunks)
+
+    def get_changes_since(self, repo_slug: str, base_sha: str, head_sha: str) -> ChangesSince:
+        try:
+            url = f"{self.base_url}/repos/{self._repo_path(repo_slug)}/compare/{base_sha}...{head_sha}"
+            response = self._request("GET", url, timeout=30)
+            if response.status_code == 404:
+                return ChangesSince("unknown")
+            response.raise_for_status()
+            data = response.json()
+            commits = data.get("commits") or []
+            # "ahead" means the old commit is still part of the branch
+            if data.get("status") != "ahead" or data.get("total_commits") != len(commits):
+                return ChangesSince("unknown")
+            merged = any(len(c.get("parents") or []) > 1 for c in commits)
+
+            headers = {**self.headers, "Accept": "application/vnd.github.diff"}
+            response = self._request("GET", url, headers=headers, timeout=30)
+            response.raise_for_status()
+            return ChangesSince("merged" if merged else "linear", self._text(response))
+        except Exception as e:
+            logger.warning(f"Could not compare commits in {repo_slug}: {self._explain(e)}")
+            return ChangesSince("unknown")
+
+    def get_branch_head(self, repo_slug: str, branch: str) -> Optional[str]:
+        try:
+            url = f"{self.base_url}/repos/{self._repo_path(repo_slug)}/commits/{quote_path(branch)}"
+            return self._get_json(url)["sha"]
+        except Exception as e:
+            logger.warning(f"Could not read branch {branch} in {repo_slug}: {self._explain(e)}")
+            return None
+
+    def download_archive(self, repo_slug: str, ref: str) -> Optional[bytes]:
+        return self._download(
+            f"{self.base_url}/repos/{self._repo_path(repo_slug)}/zipball/{quote_path(ref)}"
+        )
 
     # ------------------------------------------------------------------
     # Repo-aware file access (used by agentic review and the indexer)
@@ -112,7 +164,7 @@ class GitHubProvider(GitProvider):
 
     def get_file_content(self, repo_slug: str, file_path: str, ref: str = "HEAD") -> Optional[str]:
         try:
-            url = f"{self.base_url}/repos/{self._repo_path(repo_slug)}/contents/{file_path}"
+            url = f"{self.base_url}/repos/{self._repo_path(repo_slug)}/contents/{quote_path(file_path)}"
             headers = {**self.headers, "Accept": "application/vnd.github.raw+json"}
             params = {"ref": ref} if ref and ref != "HEAD" else {}
             response = self._request("GET", url, headers=headers, params=params, timeout=20)
@@ -122,7 +174,7 @@ class GitHubProvider(GitProvider):
                 return None
 
             response.raise_for_status()
-            return response.text
+            return self._text(response)
 
         except Exception as e:
             logger.error(f"Error fetching file {file_path}: {e}")
@@ -132,7 +184,7 @@ class GitHubProvider(GitProvider):
         self, repo_slug: str, dir_path: str = "", ref: str = "HEAD"
     ) -> Optional[List[Dict[str, Any]]]:
         try:
-            path = dir_path.rstrip("/")
+            path = quote_path(dir_path)
             url = f"{self.base_url}/repos/{self._repo_path(repo_slug)}/contents/{path}"
             params = {"ref": ref} if ref and ref != "HEAD" else {}
 
@@ -175,7 +227,7 @@ class GitHubProvider(GitProvider):
             logger.debug(f"Posted comment to PR #{pr_id}")
             return True
         except Exception as e:
-            logger.error(f"Error posting comment: {e}")
+            logger.error(f"Error posting comment: {self._explain(e)}")
             return False
 
     def post_inline_comment(
@@ -186,6 +238,8 @@ class GitHubProvider(GitProvider):
         line_number: int,
         comment: str,
         commit_sha: Optional[str] = None,
+        old_path: Optional[str] = None,
+        old_line: Optional[int] = None,
     ) -> bool:
         try:
             repo_path = self._repo_path(repo_slug)
@@ -210,13 +264,7 @@ class GitHubProvider(GitProvider):
             logger.debug(f"Posted inline comment to {file_path}:{line_number}")
             return True
         except Exception as e:
-            # Include GitHub's response body — a bare 422 hides the actual
-            # reason (e.g. "line must be part of the diff", binary file)
-            detail = ""
-            resp = getattr(e, "response", None)
-            if resp is not None:
-                detail = f" — {resp.text[:300]}"
-            logger.error(f"Error posting inline comment: {e}{detail}")
+            logger.warning(f"Inline comment not accepted: {self._explain(e)}")
             return False
 
     def approve_pull_request(self, repo_slug: str, pr_id: int) -> bool:
@@ -227,13 +275,8 @@ class GitHubProvider(GitProvider):
             logger.info(f"Approved PR #{pr_id} in {repo_slug}")
             return True
         except Exception as e:
-            # Surface GitHub's reason — the common one is a 422 because the
-            # token belongs to the PR author (GitHub forbids self-approval)
-            detail = ""
-            resp = getattr(e, "response", None)
-            if resp is not None:
-                detail = f" — {resp.text[:300]}"
-            logger.error(f"Error approving PR #{pr_id}: {e}{detail}")
+            # Usually a 422 because the token belongs to the PR author
+            logger.error(f"Error approving PR #{pr_id}: {self._explain(e)}")
             return False
 
     def test_connection(self) -> bool:
@@ -244,7 +287,8 @@ class GitHubProvider(GitProvider):
             logger.info(f"GitHub connection successful. Authenticated as: {login}")
             return True
         except Exception as e:
-            logger.error(f"GitHub connection test failed: {e}")
+            self.last_error = self._explain(e)
+            logger.error(f"GitHub connection test failed: {self.last_error}")
             return False
 
     # ------------------------------------------------------------------

@@ -2,7 +2,8 @@
 Data models for FikaCheck
 """
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
 from pydantic import BaseModel, Field
 
 
@@ -58,7 +59,7 @@ class PRInfo(BaseModel):
 
 
 class CodeIssue(BaseModel):
-    """Individual code issue found during review"""
+    """One problem found during review"""
     severity: str  # "critical", "warning", "info"
     category: str  # "security", "performance", "code-quality", "bug"
     title: str
@@ -67,22 +68,48 @@ class CodeIssue(BaseModel):
     line_number: Optional[int] = None
     code_snippet: Optional[str] = None
     suggestion: Optional[str] = None
+    evidence: str = ""
+    confidence: float = 0.0
 
 
 class ReviewResult(BaseModel):
-    """Result of AI code review"""
-    summary: str = ""
+    """
+    Result of one AI review.
+
+    status is "success" or "failed". For a failure, `error` says why and
+    `error_kind` what to do about it (see src.llm.base.LLMError).
+    """
+    status: str = "success"
+    error: Optional[str] = None
+    error_kind: Optional[str] = None
+
     issues: List[CodeIssue] = Field(default_factory=list)
-    should_approve: bool
-    has_ticket_context: bool = False
-    ticket_keys: List[str] = Field(default_factory=list)
-    tokens_used: int = 0  # Sum of input + output for metrics tracking
-    input_tokens: int = 0  # Prompt / context tokens
-    output_tokens: int = 0  # Completion tokens including reasoning
-    reasoning_tokens: int = 0  # Subset of output_tokens used for hidden reasoning
-    files_changed: int = 0  # Number of files in diff
-    lines_changed: int = 0  # Lines added + removed
+    #: Findings the model returned that did not meet the bar, with the reason
+    dropped: List[str] = Field(default_factory=list)
+    #: (path, reason) for changed files the model never saw
+    left_out: List[Tuple[str, str]] = Field(default_factory=list)
+    files_changed: int = 0
+    lines_changed: int = 0
+
+    model: str = ""
+    lookups: int = 0  # tool calls the model made
+    input_tokens: int = 0  # everything sent, cached parts included
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
+    output_tokens: int = 0  # including reasoning
+    reasoning_tokens: int = 0
+    cost_usd: float = 0.0
 
     @property
-    def comment_count(self) -> int:
-        return len(self.issues)
+    def tokens_used(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+    @property
+    def should_approve(self) -> bool:
+        """Good enough to approve, as far as this review saw."""
+        return (
+            self.status == "success"
+            and not self.left_out
+            and len(self.issues) < 5
+            and all(issue.severity != "critical" for issue in self.issues)
+        )

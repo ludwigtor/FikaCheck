@@ -1,12 +1,11 @@
 """
-State Manager
-Tracks which PRs have been reviewed (per commit SHA) to avoid duplicate reviews.
+Remembers which pull requests have been handled, and at which commit.
 """
 
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
@@ -14,169 +13,139 @@ from src.jsonio import atomic_write_json
 
 
 class StateManager:
-    """Manages state of reviewed PRs"""
+    """
+    One entry per open pull request:
 
-    def __init__(self, state_file: str):
+    head_sha      the commit this entry is about
+    status        "success", "skipped" (nothing to review), "failed", or
+                  "seen" (was open before FikaCheck knew the repository)
+    baseline_sha  the newest commit whose code has actually been reviewed.
+                  A failed review keeps the older baseline, so the next one
+                  covers what it missed.
+    engine        model used. A failed review is tried again after a change.
+    approvable    no blocking findings so far, in this or earlier reviews
+    """
+
+    def __init__(self, state_file: str, read_only: bool = False):
         self.state_file = Path(state_file)
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-
+        self.read_only = read_only
         self.state: Dict[str, Dict[int, dict]] = {}
-        self.load_state()
+        self._load()
 
-    def load_state(self):
-        """Load state from file"""
-        if self.state_file.exists():
-            try:
-                with open(self.state_file, "r") as f:
-                    data = json.load(f)
-
-                # JSON keys are strings; convert pr_id back to int for in-memory use
-                for repo_slug, prs in data.items():
-                    self.state[repo_slug] = {
-                        int(pr_id_str): pr_data for pr_id_str, pr_data in prs.items()
-                    }
-
-                logger.info(f"Loaded state from {self.state_file}")
-
-            except Exception as e:
-                logger.error(f"Error loading state: {e}")
-                self.state = {}
-        else:
-            logger.info("No existing state file, starting fresh")
-            self.state = {}
-
-    def save_state(self):
-        """Save state to file"""
+    def _load(self) -> None:
+        if not self.state_file.exists():
+            logger.info("No review history yet, starting fresh")
+            return
         try:
-            data = {
-                repo_slug: {str(pr_id): entry for pr_id, entry in prs.items()}
-                for repo_slug, prs in self.state.items()
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            self.state = {
+                slug: {int(pr_id): entry for pr_id, entry in prs.items()} for slug, prs in data.items()
             }
+        except (OSError, ValueError, AttributeError) as e:
+            logger.error(f"Could not read {self.state_file}: {e}")
+            if not self.read_only:
+                backup = self.state_file.with_suffix(".unreadable.json")
+                self.state_file.replace(backup)
+                logger.error(f"Moved it to {backup} and started fresh")
 
-            atomic_write_json(self.state_file, data)
+    def save(self) -> None:
+        if self.read_only:
+            return
+        try:
+            atomic_write_json(self.state_file, {
+                slug: {str(pr_id): entry for pr_id, entry in prs.items()}
+                for slug, prs in self.state.items()
+            })
+        except OSError as e:
+            logger.error(f"Could not save review history: {e}")
 
-            logger.debug(f"Saved state to {self.state_file}")
+    def get(self, slug: str, pr_id: int) -> Optional[Dict[str, Any]]:
+        return self.state.get(slug, {}).get(pr_id)
 
-        except Exception as e:
-            logger.error(f"Error saving state: {e}")
-
-    def is_reviewed(self, repo_slug: str, pr_id: int, head_sha: str) -> bool:
+    def is_handled(self, slug: str, pr_id: int, head_sha: str, engine: str = "") -> bool:
         """
-        Check if PR has been reviewed at this commit SHA.
+        Whether this commit needs no further work.
 
-        SHA-based tracking ensures:
-        - Re-review when new commits are pushed
-        - Skip when only comments/metadata changed
-        - No duplicate reviews
+        Tracked by commit, so new commits get a review while edits to the
+        title or description don't.
         """
-        entry = self.state.get(repo_slug, {}).get(pr_id)
-        if not entry:
+        entry = self.get(slug, pr_id)
+        if not entry or entry.get("head_sha") != head_sha:
             return False
-        return entry.get("head_sha") == head_sha
+        if entry.get("status") == "failed" and engine and entry.get("engine") != engine:
+            return False
+        return True
 
-    def mark_reviewed(
+    def baseline(self, slug: str, pr_id: int) -> Optional[str]:
+        """The newest reviewed commit, or None if there is nothing to build on."""
+        entry = self.get(slug, pr_id)
+        if not entry:
+            return None
+        if "baseline_sha" in entry:
+            return entry["baseline_sha"]
+        # Entries from earlier versions
+        if entry.get("status") == "success" and not entry.get("bootstrap"):
+            return entry.get("head_sha")
+        return None
+
+    def record(
         self,
-        repo_slug: str,
+        slug: str,
         pr_id: int,
         head_sha: str,
-        ticket_keys: list = None,
+        status: str,
         comment_count: int = 0,
-        bootstrap: bool = False,
-        status: str = "success",
-        error_message: str = None,
-    ):
-        """
-        Mark PR as reviewed at a specific commit SHA.
-
-        Args:
-            bootstrap: True when marking existing PRs as seen without reviewing
-            status: "success", "failed", or "skipped" (e.g. PR too large)
-            error_message: Failure summary when status != "success"
-        """
-        if repo_slug not in self.state:
-            self.state[repo_slug] = {}
-
-        self.state[repo_slug][pr_id] = {
+        ticket_keys: Optional[List[str]] = None,
+        error: Optional[str] = None,
+        engine: str = "",
+        approvable: bool = False,
+    ) -> None:
+        reviewed = status in ("success", "skipped")
+        self.state.setdefault(slug, {})[pr_id] = {
             "pr_id": pr_id,
             "head_sha": head_sha,
+            "status": status,
+            "baseline_sha": head_sha if reviewed else self.baseline(slug, pr_id),
             "reviewed_at": datetime.now().isoformat(),
             "ticket_keys": ticket_keys or [],
             "comment_count": comment_count,
-            "bootstrap": bootstrap,
-            "status": status,
-            "error_message": error_message,
+            "error_message": error,
+            "engine": engine,
+            "approvable": approvable,
         }
+        self.save()
+        logger.info(f"Recorded PR #{pr_id} at {head_sha[:7]} in {slug} as {status}")
 
-        self.save_state()
+    def forget_closed(self, slug: str, open_pr_ids: List[int]) -> None:
+        """Remove closed and merged pull requests, to keep the file small."""
+        entries = self.state.get(slug, {})
+        closed = [pr_id for pr_id in entries if pr_id not in open_pr_ids]
+        for pr_id in closed:
+            del entries[pr_id]
+        if closed:
+            logger.info(f"Forgot {len(closed)} closed PRs in {slug}")
+            self.save()
 
-        if bootstrap:
-            logger.info(f"Bootstrapped PR #{pr_id} at SHA {head_sha[:7]} in {repo_slug}")
-        else:
-            label = "reviewed" if status == "success" else f"reviewed ({status})"
-            logger.info(f"Marked PR #{pr_id} at SHA {head_sha[:7]} in {repo_slug} as {label}")
+    def knows_repo(self, slug: str) -> bool:
+        return slug in self.state
 
-    def cleanup_old_prs(self, repo_slug: str, open_pr_ids: List[int]):
-        """Remove closed/merged PRs from state to keep file size manageable"""
-        if repo_slug not in self.state:
-            return
-
-        closed_prs = [
-            pr_id for pr_id in self.state[repo_slug].keys()
-            if pr_id not in open_pr_ids
-        ]
-
-        if closed_prs:
-            logger.info(f"Cleaning up {len(closed_prs)} closed PRs from state in {repo_slug}")
-            for pr_id in closed_prs:
-                del self.state[repo_slug][pr_id]
-            self.save_state()
-
-    def get_stats(self) -> Dict[str, int]:
-        """Get statistics about reviewed PRs"""
-        total_prs = sum(len(prs) for prs in self.state.values())
-        total_comments = sum(
-            pr.get("comment_count", 0)
-            for prs in self.state.values()
-            for pr in prs.values()
-        )
-
-        return {
-            "total_prs_reviewed": total_prs,
-            "total_comments_posted": total_comments,
-            "repositories": len(self.state),
-        }
-
-    def has_repo(self, repo_slug: str) -> bool:
-        """True if this repo has been seen before (bootstrapped or reviewed)."""
-        return repo_slug in self.state
-
-    def bootstrap_repo_from_prs(self, repo_slug: str, open_prs: list):
+    def mark_all_seen(self, slug: str, open_prs: list) -> None:
         """
-        Mark a repo's currently open PRs as "seen" WITHOUT posting reviews.
-
-        Runs the first time a repo is encountered — on a fresh install and
-        whenever a repo is added later via the control panel — so enabling
-        FikaCheck on a busy repo never floods its existing PRs with comments.
-        Only new PRs (or new commits) are reviewed after that.
+        Note a new repository's open pull requests without reviewing them,
+        so that adding a busy repository doesn't flood it with comments.
         """
-        logger.info(
-            f"BOOTSTRAP: first time seeing {repo_slug} — marking "
-            f"{len(open_prs)} open PRs as seen without reviewing"
-        )
-
-        # Create the repo key even when there are no open PRs, so the
-        # bootstrap doesn't re-run every cycle
-        self.state.setdefault(repo_slug, {})
-
+        entries = self.state.setdefault(slug, {})
         for pr in open_prs:
-            self.mark_reviewed(
-                repo_slug=repo_slug,
-                pr_id=pr.id,
-                head_sha=pr.source_commit,
-                ticket_keys=pr.ticket_keys,
-                comment_count=0,
-                bootstrap=True,
-            )
-
-        self.save_state()
-        logger.info(f"Bootstrap of {repo_slug} complete — only new PRs/commits will be reviewed")
+            entries[pr.id] = {
+                "pr_id": pr.id,
+                "head_sha": pr.source_commit,
+                "status": "seen",
+                "baseline_sha": None,
+                "reviewed_at": datetime.now().isoformat(),
+                "comment_count": 0,
+            }
+        self.save()
+        logger.info(
+            f"First time seeing {slug}: {len(open_prs)} open PRs noted without review. "
+            "New PRs and new commits will be reviewed."
+        )
