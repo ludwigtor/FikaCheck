@@ -17,7 +17,7 @@ from src.status_board import StatusBoard
 def client():
     Path("config.yaml").write_text(yaml.safe_dump({
         "repositories": [{"name": "Shop", "slug": "me/shop", "enabled": True, "my_own_setting": 5}],
-        "budget": {"monthly_usd": 20},
+        "polling": {"interval_seconds": 60},
     }))
     return TestClient(api.app)
 
@@ -27,7 +27,7 @@ def saved():
 
 
 def record(slug="me/shop", **result):
-    Metrics().record_review(slug, PULL_REQUEST, ReviewResult(lines_changed=100, cost_usd=0.5, **result), 1)
+    Metrics().record_review(slug, PULL_REQUEST, ReviewResult(lines_changed=100, **result), 1)
 
 
 def test_password(client, monkeypatch):
@@ -53,7 +53,7 @@ def test_saving_keeps_what_the_panel_does_not_know_and_adds_no_defaults(client):
     client.put("/api/repos/me/shop", json={"name": "New name", "slug": "me/shop"})
     config = saved()
     assert config["repositories"][0] == {"name": "New name", "slug": "me/shop", "enabled": True, "my_own_setting": 5}
-    assert set(config) == {"repositories", "budget"}
+    assert set(config) == {"repositories", "polling"}
 
 
 @pytest.mark.parametrize("slug", ["https://github.com/me/app", "", "../x", "me/ap p", "me//app"])
@@ -83,13 +83,12 @@ def test_links_to_pull_requests(client, provider, git, slug, url):
     assert api.pull_request_url(provider, slug, 1) == url
 
 
-def test_status_shows_problems_and_budget(client):
+def test_status_shows_problems(client):
     record()
     StatusBoard().report("ai", "The key was refused")
     status = client.get("/api/reviewer/status").json()
     assert status["paused"] is True
     assert status["problems"][0]["message"] == "The key was refused"
-    assert status["budget"]["monthly_usd"] == 20 and status["budget"]["spent_month_usd"] == 0.5
     client.post("/api/reviewer/start")
     assert client.get("/api/reviewer/status").json()["paused"] is False
 
@@ -104,7 +103,7 @@ def test_choosing_a_model(client, monkeypatch):
     assert "sk-very-secret" not in answer.text
     vendors = {p["provider"]: p for p in answer.json()["providers"]}
     assert vendors["anthropic"]["has_key"] and not vendors["openai"]["has_key"]
-    assert all(m["input_usd"] for p in vendors.values() for m in p["models"])
+    assert "claude-opus-5-6" in vendors["anthropic"]["models"]
 
 
 def test_a_model_from_the_wrong_vendor_is_refused(client, monkeypatch):

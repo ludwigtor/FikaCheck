@@ -9,7 +9,7 @@ instead of as a review that never arrives.
 
 import copy
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -52,10 +52,14 @@ DEFAULTS: Dict[str, Any] = {
         "max_steps": 12,
         "prompt_generator_model": None,
         "refusal_fallback": True,
-        "prices": {},
     },
     "repositories": [],
-    "polling": {"interval_seconds": 300, "skip_drafts": True, "settle_minutes": 0},
+    "polling": {
+        "interval_seconds": 300,
+        "skip_drafts": True,
+        "settle_minutes": 0,
+        "max_reviews_per_hour": None,
+    },
     "review": {
         "max_prompt_tokens": 60000,
         "max_file_tokens": 25000,
@@ -67,12 +71,6 @@ DEFAULTS: Dict[str, Any] = {
             "*.lock", "package-lock.json", "yarn.lock", "*.min.js", "*.min.css",
             "dist/*", "build/*", "node_modules/*", ".terraform/*", "terraform.tfstate*",
         ],
-    },
-    "budget": {
-        "monthly_usd": None,
-        "daily_usd": None,
-        "per_review_usd": 1.0,
-        "max_reviews_per_hour": None,
     },
     "indexing": {"enabled": True, "refresh_hours": 24},
     "state": {"file": "data/reviewed_prs.json"},
@@ -102,7 +100,6 @@ class AISettings:
     max_steps: int = 12
     prompt_generator_model: str = ""
     refusal_fallback: bool = True
-    prices: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def label(self) -> str:
@@ -183,7 +180,6 @@ def ai_settings(config: Dict[str, Any]) -> AISettings:
         max_steps=int(ai.get("max_steps") or 12),
         prompt_generator_model=generator,
         refusal_fallback=bool(ai.get("refusal_fallback", True)),
-        prices=ai.get("prices") or {},
     )
 
 

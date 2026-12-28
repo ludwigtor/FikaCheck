@@ -8,7 +8,7 @@ AI code review that you host yourself. It reads your open pull requests on GitHu
 
 It asks the git host for new commits every few minutes instead of using webhooks, so it runs fine behind a firewall.
 
-To see what a review looks like, without keys or cost:
+To see what a review looks like, without any keys:
 
 ```bash
 pip install -r requirements.txt
@@ -64,15 +64,15 @@ jobs:
 
 The check fails on critical findings, and when the review couldn't be done. To block merging, add a branch ruleset that requires the status check `FikaCheck`. Give yourself bypass permission, for the day the AI service is down.
 
-Every push is reviewed in full and billed. Pull requests from forks don't get your key, so the check fails there. Settings can go in `.github/fikacheck.yml`, in the same format as `config.yaml`.
+Every push is reviewed in full. Pull requests from forks don't get your key, so the check fails there. Settings can go in `.github/fikacheck.yml`, in the same format as `config.yaml`.
 
 ## Good to know
 
 - Your diffs, and the files the model looks up, are sent to OpenAI or Anthropic. If `OPENAI_API_KEY` is set, the server version also uploads your code to an OpenAI vector store for search. Turn that off with `indexing.enabled: false`.
 - `claude-opus-5-6` requires that Anthropic may keep data for 30 days.
-- Set a budget in `config.yaml`, and a limit with the vendor. On a public repository, anyone who opens a pull request spends your money.
+- FikaCheck has no spending limit, so set one with OpenAI or Anthropic. On a public repository, anyone who opens a pull request spends your money. `polling.max_reviews_per_hour` slows it down.
 - Set `PANEL_PASSWORD` if others can reach the control panel.
-- `python review_pr.py --repo owner/name --pr 12 --dry-run` shows what would be sent for a pull request and roughly what it costs, without calling the model.
+- `python review_pr.py --repo owner/name --pr 12 --dry-run` shows what would be sent for a pull request, without calling the model.
 - It will miss things and it will be wrong sometimes. Keep reviewing.
 
 ## Development

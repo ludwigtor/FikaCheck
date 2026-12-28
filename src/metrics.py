@@ -1,8 +1,7 @@
 """
 Review and indexing history, one JSON object per line under metrics/.
 
-The control panel builds its numbers from these files, and the budget reads
-the spending from them, so they are the one record of what has happened.
+The control panel builds its numbers from these files.
 """
 
 import json
@@ -12,17 +11,12 @@ from typing import Any, Dict, Iterator, List, Optional
 
 from loguru import logger
 
-from src.pricing import EMBEDDING_PER_MILLION
-
 # Reading speed for careful review, in changed lines per hour. The usual
 # recommendation is 200 to 500 lines per hour.
 REVIEW_LINES_PER_HOUR = 400
 MIN_MINUTES, MAX_MINUTES = 2, 60
 # For entries from earlier versions, which did not record the size
 DEFAULT_MINUTES = 12
-
-# What earlier versions paid per million tokens (gpt-5.1-codex-mini)
-_OLD_INPUT, _OLD_OUTPUT = 0.25, 2.00
 
 
 def read_jsonl(path) -> List[dict]:
@@ -47,22 +41,6 @@ def read_jsonl(path) -> List[dict]:
     except OSError as e:
         logger.error(f"Failed to read {path}: {e}")
     return entries
-
-
-def review_cost_usd(entry: dict) -> float:
-    """Cost of one review. It is recorded at the time; older entries lack it."""
-    if entry.get("cost_usd") is not None:
-        return float(entry["cost_usd"])
-    input_tokens = entry.get("input_tokens") or 0
-    output_tokens = entry.get("output_tokens") or 0
-    if not input_tokens and not output_tokens:
-        input_tokens = int((entry.get("tokens") or 0) * 0.7)
-        output_tokens = (entry.get("tokens") or 0) - input_tokens
-    return (input_tokens * _OLD_INPUT + output_tokens * _OLD_OUTPUT) / 1_000_000
-
-
-def indexing_cost_usd(entry: dict) -> float:
-    return (entry.get("estimated_tokens") or 0) * EMBEDDING_PER_MILLION / 1_000_000
 
 
 def minutes_saved(entry: dict) -> float:
@@ -95,9 +73,7 @@ class Metrics:
             logger.error(f"Failed to write metrics: {e}")
 
     def record_review(self, slug: str, pr, result, comments: int, status: Optional[str] = None) -> None:
-        """
-        Log a review, failed ones included: they cost money too.
-        """
+        """Log a review. Failed ones too, since they also use tokens."""
         findings: Dict[str, int] = {}
         for issue in result.issues:
             for key in (f"severity:{issue.severity}", f"category:{issue.category}"):
@@ -119,7 +95,6 @@ class Metrics:
             "cached_tokens": result.cached_tokens,
             "output_tokens": result.output_tokens,
             "reasoning_tokens": result.reasoning_tokens,
-            "cost_usd": result.cost_usd,
         })
 
     def record_indexing(self, slug: str, branch: str, files: int, characters: int) -> None:
@@ -149,12 +124,6 @@ class Metrics:
     def indexing(self, days: Optional[int] = None) -> List[dict]:
         return list(self._entries("indexing", days))
 
-    def spent_usd(self, days: Optional[int] = None) -> float:
-        return sum(map(review_cost_usd, self.reviews(days))) + sum(map(indexing_cost_usd, self.indexing(days)))
-
-    def spent_this_month_usd(self) -> float:
-        return self.spent_usd(days=datetime.now().day)
-
     def reviews_in_last_hour(self) -> int:
         since = (datetime.now() - timedelta(hours=1)).isoformat()
         return sum(1 for entry in self.reviews(days=2) if entry.get("timestamp", "") >= since)
@@ -176,7 +145,6 @@ def summarize(reviews: List[dict]) -> Dict[str, Any]:
         "failed": len(reviews) - len(done),
         "issues_found": sum(entry.get("comments") or 0 for entry in done),
         "hours_saved_estimate": round(sum(map(minutes_saved, done)) / 60, 1),
-        "cost_usd": round(sum(map(review_cost_usd, reviews)), 2),
         "by_severity": severity,
         "by_category": category,
     }

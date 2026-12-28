@@ -6,7 +6,6 @@ import anthropic
 
 from src.config import AISettings, env
 from src.llm.base import Conversation, LLMBackend, LLMError, ToolCall, ToolResult, Turn, Usage
-from src.pricing import cost_usd
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
@@ -157,16 +156,12 @@ class AnthropicConversation(Conversation):
         for attempt in attempts:
             cached = attempt.cache_read_input_tokens or 0
             written = attempt.cache_creation_input_tokens or 0
-            usage = Usage(
+            total.add(Usage(
                 input=(attempt.input_tokens or 0) + cached + written,
                 cached=cached,
                 cache_write=written,
                 output=attempt.output_tokens or 0,
-            )
-            usage.cost_usd = cost_usd(
-                getattr(attempt, "model", None) or message.model, usage, self.backend.settings.prices
-            )
-            total.add(usage)
+            ))
         details = getattr(message.usage, "output_tokens_details", None)
         total.reasoning = getattr(details, "thinking_tokens", 0) or 0
         return total

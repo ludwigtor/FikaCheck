@@ -4,15 +4,15 @@ Try a review without posting anything.
 
     python review_pr.py --demo
         A made-up pull request with prepared answers. Needs no keys, no
-        configuration and no network, and costs nothing.
+        configuration and no network.
 
     python review_pr.py --repo owner/name --pr 123 --dry-run
         Your pull request, without calling a model. Shows exactly what would
-        be sent and roughly what it would cost.
+        be sent.
 
     python review_pr.py --repo owner/name --pr 123
-        A real review, printed here instead of posted. This one is billed.
-        Add --model to compare models.
+        A real review, printed here instead of posted. This one uses
+        your API key. Add --model to compare models.
 """
 
 import argparse
@@ -28,10 +28,9 @@ from src.code_search import SemanticIndex
 from src.config import ConfigError, ai_settings, env, load_config, vendor_of, with_defaults
 from src.diffs import estimate_tokens
 from src.dry_run import DryRunProvider, silent_backend
-from src.llm import LLMError, Usage, create_backend
+from src.llm import LLMError, create_backend
 from src.metrics import Metrics
 from src.pipeline import ReviewPipeline, StopReviewing
-from src.pricing import cost_usd
 from src.providers import get_provider_for_repo
 from src.state_manager import StateManager
 from src.status_board import StatusBoard
@@ -108,12 +107,9 @@ def run_real(args) -> int:
     if args.dry_run and backend.conversations:
         conversation = backend.conversations[0]
         size = estimate_tokens(conversation.system + conversation.sent[0])
-        first = cost_usd(settings.model, Usage(input=size), settings.prices)
-        limit = config["budget"]["per_review_usd"]
         print(f"\n=== System prompt ===\n{conversation.system}")
         print(f"\n=== Request ===\n{conversation.sent[0]}")
-        print(f"\nNothing was sent. This is about {size} tokens, ${first:.4f} with {settings.model}.")
-        print("Lookups and the answer come on top" + (f", up to about ${limit:.2f} in total." if limit else "."))
+        print(f"\nNothing was sent. With {settings.model} this would be about {size} tokens, before lookups.")
     return 0 if result and result.status == "success" else 1
 
 

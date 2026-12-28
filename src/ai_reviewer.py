@@ -75,11 +75,10 @@ class AIReviewer:
         result.cache_write_tokens = usage.cache_write
         result.output_tokens = usage.output
         result.reasoning_tokens = usage.reasoning
-        result.cost_usd = round(usage.cost_usd, 6)
         logger.info(
             f"Review {result.status}: {len(result.issues)} findings kept, {len(result.dropped)} dropped, "
             f"{tools.calls} lookups, {usage.input} tokens in ({usage.cached} cached), "
-            f"{usage.output} out, ${usage.cost_usd:.4f}"
+            f"{usage.output} out"
         )
         return result
 
@@ -87,14 +86,13 @@ class AIReviewer:
         """Run the conversation to its final answer. Adds to `usage` as it goes."""
         conversation = self.backend.start(system, tools.definitions, ANSWER_SCHEMA)
         conversation.send(request)
-        limit = self.config["budget"].get("per_review_usd")
         max_steps = max(2, self.config["ai"]["max_steps"])
         reminded = retried = False
         mode = "required"
 
         for step in range(1, max_steps + 1):
-            if mode != "none" and step > 1 and (step == max_steps or (limit and usage.cost_usd >= limit * 0.8)):
-                logger.info("Asking for the final answer: step or cost limit reached")
+            if mode != "none" and step == max_steps:
+                logger.info("Asking for the final answer: out of steps")
                 conversation.send(ANSWER_NOW)
                 mode = "none"
 

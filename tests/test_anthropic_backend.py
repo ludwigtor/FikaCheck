@@ -92,15 +92,14 @@ def test_a_whole_conversation(server, make):
     assert user["content"][0]["is_error"] is True
 
 
-def test_usage_and_cost(server, make):
+def test_usage(server, make):
     server.on("POST", PATH, stream(TEXT), headers=SSE)
     usage = start(make()).step().usage
     # Anthropic reports uncached, cached and written separately
     assert (usage.input, usage.cached, usage.cache_write, usage.output) == (1000, 600, 100, 100)
-    assert usage.cost_usd == pytest.approx((300 * 4 + 600 * 0.2 + 100 * 5 + 100 * 20) / 1e6)
 
 
-def test_every_attempt_is_paid_for_when_another_model_takes_over(server, make):
+def test_every_attempt_is_counted_when_another_model_takes_over(server, make):
     attempt = {"input_tokens": 1000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 100}
     usage = {"iterations": [
         {"type": "message", "model": "claude-opus-5-6", **attempt},
@@ -111,7 +110,7 @@ def test_every_attempt_is_paid_for_when_another_model_takes_over(server, make):
     talk = start(make())
     turn = talk.step()
     assert turn.model == "claude-opus-4-8"
-    assert turn.usage.cost_usd == pytest.approx((1000 * 4 + 100 * 20 + 1000 * 5 + 100 * 25) / 1e6)
+    assert (turn.usage.input, turn.usage.output) == (2000, 200)
     # The first model's thinking must not be sent back, the marker must
     assert [b.type for b in talk.messages[1]["content"]] == ["fallback", "tool_use"]
 

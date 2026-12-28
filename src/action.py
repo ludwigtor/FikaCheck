@@ -139,9 +139,6 @@ def read_settings(provider: GitHubProvider, slug: str, branch: str) -> Dict[str,
         if level == "error":
             raise CannotReview(f"Settings: {message}")
         logger.warning(f"Settings: {message}")
-    budget = config["budget"]
-    if any(budget.get(k) is not None for k in ("monthly_usd", "daily_usd", "max_reviews_per_hour")):
-        logger.warning("Only budget.per_review_usd works here. Set a monthly limit with the AI vendor.")
 
     config["review"]["incremental"] = False
     config["polling"]["settle_minutes"] = 0
@@ -242,7 +239,7 @@ def main(backend=None) -> int:
         result, pr = review(backend)
         passed, message = verdict(result, fail_on)
         if result:
-            report = summary_comment(result, pr) + f"\n\nCost: about ${result.cost_usd:.3f} ({result.model})"
+            report = summary_comment(result, pr)
     except (CannotReview, ConfigError, LLMError) as e:
         passed, message = False, str(e)
     except Exception as e:

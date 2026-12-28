@@ -80,12 +80,10 @@ def test_a_whole_conversation(server, backend):
     assert added[0]["encrypted_content"] == "sealed"
 
 
-def test_usage_and_cost(server, backend):
+def test_usage(server, backend):
     server.on("POST", PATH, response(message("{}")))
     usage = start(backend).step().usage
     assert (usage.input, usage.cached, usage.cache_write, usage.output, usage.reasoning) == (1000, 600, 100, 100, 40)
-    # 300 at $2, 600 at $0.10, 100 at $2.50, 100 out at $10
-    assert usage.cost_usd == pytest.approx((600 + 60 + 250 + 1000) / 1e6)
 
 
 def test_models_that_cannot_be_forced_are_asked_instead(server, backend):

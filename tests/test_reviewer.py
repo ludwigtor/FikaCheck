@@ -28,7 +28,6 @@ def test_looks_things_up_then_answers(review):
     assert talk.tool_modes == ["required", "auto"]
     assert "request.args" in talk.results[0].content
     assert result.lookups == 1
-    assert result.cost_usd == pytest.approx(0.0156)
 
 
 def test_findings_made_without_looking_are_sent_back_once(review):
@@ -52,12 +51,6 @@ def test_has_to_answer_when_the_steps_run_out(review, config):
     assert result.status == "success"
 
 
-def test_has_to_answer_when_the_cost_limit_is_near(review, config):
-    config["budget"]["per_review_usd"] = 0.01
-    _, talk = review(lookup("list_directory", path=""), answer())
-    assert talk.tool_modes == ["required", "none"]
-
-
 @pytest.mark.parametrize("step, kind", [
     (LLMError("config", "bad key"), "config"),
     (LLMError("transient", "busy"), "transient"),
@@ -71,9 +64,9 @@ def test_failures_say_what_kind_they_are(review, step, kind):
     assert not result.should_approve
 
 
-def test_a_failed_review_still_reports_what_it_cost(review):
+def test_a_failed_review_still_reports_its_tokens(review):
     result, _ = review(lookup("list_directory", path=""), LLMError("transient", "busy"))
-    assert result.cost_usd > 0 and result.input_tokens == 4100
+    assert result.input_tokens == 4100
 
 
 def test_a_malformed_answer_gets_a_second_chance(review):

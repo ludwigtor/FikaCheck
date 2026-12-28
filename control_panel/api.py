@@ -5,7 +5,7 @@ Web interface for managing repositories and viewing metrics.
 """
 
 import hmac
-from typing import Any, Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 import yaml
 from dotenv import load_dotenv
@@ -13,7 +13,6 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from loguru import logger
 from pydantic import BaseModel, Field, field_validator
 
-from src import budget
 from src.config import (
     API_KEY_VARS,
     DEFAULT_MODELS,
@@ -26,8 +25,7 @@ from src.config import (
     with_defaults,
 )
 from src.llm import LLMError, create_backend
-from src.metrics import Metrics, is_completed, review_cost_usd, summarize
-from src.pricing import find_price
+from src.metrics import Metrics, is_completed, summarize
 from src.prompts import GENERATOR_PROMPT
 from src.runtime_state import is_paused, set_paused
 from src.status_board import read_status
@@ -185,7 +183,6 @@ def list_reviews(repo: Optional[str] = None, days: int = 30, limit: int = 100) -
             "comments": e.get("comments") or 0,
             "findings": e.get("findings") or {},
             "model": e.get("model") or "",
-            "cost_usd": round(review_cost_usd(e), 4),
             "url": pull_request_url(providers.get(e.get("repo")), e.get("repo"), e.get("pr_id")),
         }
         for e in reversed(entries[-max(1, min(limit, 500)):])
@@ -268,15 +265,6 @@ def _current_ai() -> AISettings:
     return ai_settings(with_defaults(load_raw_config()))
 
 
-def _describe(model: str, overrides: Dict[str, Any]) -> dict:
-    price = find_price(model, overrides)
-    return {
-        "model": model,
-        "input_usd": price.input if price else None,
-        "output_usd": price.output if price else None,
-    }
-
-
 @app.get("/api/ai")
 def get_ai() -> dict:
     """The model in use and the ones to choose from. Keys are never returned."""
@@ -294,7 +282,7 @@ def get_ai() -> dict:
                 "default_model": DEFAULT_MODELS[vendor],
                 "has_key": bool(env(API_KEY_VARS[vendor])),
                 "key_variable": API_KEY_VARS[vendor],
-                "models": [_describe(m, settings.prices) for m in models],
+                "models": models,
             }
             for vendor, models in choices.items()
         ],
@@ -320,7 +308,7 @@ def generate_prompt(request: GeneratePromptRequest) -> dict:
     settings = _current_ai()
     try:
         backend = create_backend(
-            AISettings(settings.provider, settings.prompt_generator_model, "low", 8000, prices=settings.prices)
+            AISettings(settings.provider, settings.prompt_generator_model, "low", 8000)
         )
         turn = backend.complete(GENERATOR_PROMPT, f"Tech stack: {request.tech_stack}")
     except LLMError as e:
@@ -337,13 +325,12 @@ def generate_prompt(request: GeneratePromptRequest) -> dict:
 
 @app.get("/api/reviewer/status")
 def reviewer_status() -> dict:
-    """Whether it runs, what is wrong, and what has been spent"""
+    """Whether it runs, and what is wrong"""
     paused = is_paused()
     return {
         "paused": paused,
         "status": "paused" if paused else "running",
         **read_status(),
-        "budget": budget.overview(with_defaults(load_raw_config()), metrics),
     }
 
 

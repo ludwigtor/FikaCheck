@@ -25,14 +25,13 @@ class Usage:
     cache_write: int = 0
     output: int = 0
     reasoning: int = 0
-    cost_usd: float = 0.0
 
     @property
     def total(self) -> int:
         return self.input + self.output
 
     def add(self, other: "Usage") -> None:
-        for name in ("input", "cached", "cache_write", "output", "reasoning", "cost_usd"):
+        for name in ("input", "cached", "cache_write", "output", "reasoning"):
             setattr(self, name, getattr(self, name) + getattr(other, name))
 
 

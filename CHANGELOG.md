@@ -8,7 +8,7 @@ If your `config.yaml` says `gpt-5.1-codex-mini`, change it. OpenAI has shut that
 - Can run in GitHub Actions as a required check
 - Only new commits are reviewed after the first time
 - Fewer false alarms: findings need evidence, and suggestions are hidden by default
-- Spending limits
+- Optional limit on reviews per hour
 - The control panel shows what is wrong, lets you choose model and lists reviews
 - One expired token no longer stops everything
 - `test_review.py` is now `review_pr.py`

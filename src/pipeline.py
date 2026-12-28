@@ -5,7 +5,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from loguru import logger
 
-from src import budget
 from src.ai_reviewer import AIReviewer
 from src.comments import detached_comment, inline_comment, summary_comment
 from src.diffs import matches_ignore_pattern, parse_diff
@@ -62,11 +61,13 @@ class ReviewPipeline:
         if self._still_settling(slug, pr):
             return None
 
-        reason = budget.why_not_now(self.config, self.metrics)
-        if reason:
-            self.board.report("budget", f"{reason}. Reviews continue when the limit allows it.")
+        limit = self.config["polling"].get("max_reviews_per_hour")
+        if limit is not None and self.metrics.reviews_in_last_hour() >= int(limit):
+            # Not marked as handled, so it is picked up when there is room
+            reason = f"The limit of {int(limit)} reviews per hour is reached. Reviews continue shortly."
+            self.board.report("limit", reason)
             raise StopReviewing(reason)
-        self.board.clear("budget")
+        self.board.clear("limit")
 
         logger.info(f"PR #{pr.id} in {slug}: {pr.title}")
         diff = provider.get_pull_request_diff(slug, pr.id)

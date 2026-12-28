@@ -8,7 +8,6 @@ from loguru import logger
 
 from src.config import AISettings, env
 from src.llm.base import Conversation, LLMBackend, LLMError, ToolCall, ToolResult, Turn, Usage
-from src.pricing import cost_usd
 
 
 def translate_error(e: Exception) -> LLMError:
@@ -129,15 +128,13 @@ class OpenAIConversation(Conversation):
         if raw is None:
             return Usage()
         details = raw.input_tokens_details
-        usage = Usage(
+        return Usage(
             input=raw.input_tokens or 0,
             cached=getattr(details, "cached_tokens", 0) or 0,
             cache_write=getattr(details, "cache_write_tokens", 0) or 0,
             output=raw.output_tokens or 0,
             reasoning=getattr(raw.output_tokens_details, "reasoning_tokens", 0) or 0,
         )
-        usage.cost_usd = cost_usd(self.backend.model, usage, self.backend.settings.prices)
-        return usage
 
 
 def _read_call(item) -> ToolCall:

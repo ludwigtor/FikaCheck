@@ -63,7 +63,7 @@ def test_a_finding_is_posted_and_the_review_is_recorded(bench):
     assert (b.entry["status"], b.entry["baseline_sha"], b.entry["comment_count"]) == ("success", HEAD, 1)
     logged = b.metrics.reviews()[0]
     assert logged["findings"] == {"severity:critical": 1, "category:security": 1}
-    assert logged["cost_usd"] > 0
+    assert logged["input_tokens"] > 0
 
 
 def test_a_commit_is_reviewed_once(bench):
@@ -128,10 +128,10 @@ def test_a_failed_review_is_tried_again_with_another_model(bench):
     assert b.run().status == "success"
 
 
-def test_what_a_failed_review_cost_is_counted(bench):
+def test_the_tokens_of_a_failed_review_are_logged(bench):
     b = bench(LOOK, LLMError("permanent", "no"))
     b.run()
-    assert b.metrics.spent_usd() > 0
+    assert b.metrics.reviews()[0]["input_tokens"] > 0
     assert b.metrics.reviews()[0]["status"] == "failed"
 
 
@@ -214,16 +214,15 @@ def test_a_clean_follow_up_does_not_approve_an_open_critical_finding(bench):
 # -- limits --------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("limit", ["monthly_usd", "daily_usd", "max_reviews_per_hour"])
-def test_limits_hold_reviews_back_without_losing_them(bench, limit):
+def test_the_hourly_limit_holds_reviews_back_without_losing_them(bench):
     b = bench(answer(), answer())
     b.run()
-    b.config["budget"][limit] = 0
+    b.config["polling"]["max_reviews_per_hour"] = 1
     with pytest.raises(StopReviewing):
         b.run(NEXT)
     assert b.asked == 1 and b.entry["head_sha"] == HEAD
     assert "Reviews continue" in b.problems[0]
-    b.config["budget"][limit] = None
+    b.config["polling"]["max_reviews_per_hour"] = None
     b.run(NEXT)
     assert b.entry["head_sha"] == NEXT and b.problems == []
 

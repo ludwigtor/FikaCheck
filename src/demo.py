@@ -199,7 +199,7 @@ def finding(**changes) -> dict:
 
 
 def answer(*findings: dict, **usage) -> Turn:
-    numbers = {"input": 5200, "cached": 4100, "output": 420, "cost_usd": 0.0068, **usage}
+    numbers = {"input": 5200, "cached": 4100, "output": 420, **usage}
     return Turn(
         stop="done", text=json.dumps({"issues": list(findings)}), usage=Usage(**numbers), model="demo"
     )
@@ -209,7 +209,7 @@ def lookup(name: str, call_id: str = "call-1", **arguments) -> Turn:
     return Turn(
         stop="tools",
         tool_calls=[ToolCall(call_id, name, arguments)],
-        usage=Usage(input=4100, output=60, cost_usd=0.0088),
+        usage=Usage(input=4100, output=60),
         model="demo",
     )
 

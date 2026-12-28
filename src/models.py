@@ -98,7 +98,6 @@ class ReviewResult(BaseModel):
     cache_write_tokens: int = 0
     output_tokens: int = 0  # including reasoning
     reasoning_tokens: int = 0
-    cost_usd: float = 0.0
 
     @property
     def tokens_used(self) -> int:
