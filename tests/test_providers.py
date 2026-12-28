@@ -170,6 +170,16 @@ def test_github_puts_a_huge_diff_together_file_by_file(server, github):
     assert a.added == 1 and huge.omitted and not logo.omitted
 
 
+def test_github_says_so_when_it_does_not_list_every_file(server, github, monkeypatch):
+    monkeypatch.setattr("src.providers.github.MAX_LISTED_FILES", 2)
+    server.on("GET", "/repos/me/app/pulls/1", {"message": "too large"}, status=406)
+    server.on("GET", "/repos/me/app/pulls/1/files", [
+        {"filename": name, "patch": BODY.rstrip(), "changes": 2} for name in ("a.py", "b.py")
+    ])
+    *listed, rest = parse_diff(github.get_pull_request_diff("app", 1))
+    assert len(listed) == 2 and rest.omitted and rest.path == "everything after the first 2 files"
+
+
 def test_gitlab_position_for_new_and_unchanged_lines(server, gitlab):
     mr = "/api/v4/projects/g/app/merge_requests/3"
     server.on("GET", mr, {"diff_refs": {"base_sha": "1", "head_sha": "2", "start_sha": "3"}})

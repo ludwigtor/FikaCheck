@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch, setPanelPassword } from './api';
 import Login from './Login';
 import Notices from './Notices';
@@ -48,18 +48,25 @@ function App() {
   const [error, setError] = useState('');
   const [locked, setLocked] = useState(false);
 
+  // Only the newest request counts: an answer for 30 days may arrive after
+  // the one for all time that was asked for later
+  const newest = useRef(0);
   const load = useCallback(async () => {
+    const request = ++newest.current;
+    const outdated = () => request !== newest.current;
     try {
       const [repos, totals, status] = await Promise.all([
         apiFetch(`/repos?days=${days}`),
         apiFetch(`/dashboard?days=${days}`),
         apiFetch('/reviewer/status'),
       ]);
+      if (outdated()) return true;
       setData({ repos, totals, status, loadedAt: Date.now() });
       setLocked(false);
       setError('');
       return true;
     } catch (e) {
+      if (outdated()) return false;
       if (e.status === 401) setLocked(true);
       else setError(`The panel could not load: ${e.message}`);
       return false;

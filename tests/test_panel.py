@@ -73,6 +73,21 @@ def test_dashboard_and_reviews(client):
     assert review["url"] == "https://github.com/me/shop/pull/7" and review["title"] == PULL_REQUEST.title
 
 
+def test_repositories_say_which_host_they_use(client):
+    """The panel sends it back when saving. A guess would move the repository."""
+    Path("config.yaml").write_text(yaml.safe_dump({
+        "git": {"default_provider": "gitlab"},
+        "repositories": [{"slug": "g/a"}, {"slug": "b", "provider": "bitbucket"}],
+    }))
+    assert [r["provider"] for r in client.get("/api/repos").json()] == ["gitlab", "bitbucket"]
+
+
+def test_a_section_of_the_wrong_kind_is_explained(client):
+    Path("config.yaml").write_text("ai: false\nrepositories: []\n")
+    response = client.get("/api/ai")
+    assert response.status_code == 500 and "'ai' should be a section" in response.json()["detail"]
+
+
 def test_times_have_a_time_zone(client):
     """Without one the browser takes the container's UTC for local time."""
     record()

@@ -16,6 +16,9 @@ from src.diffs import build_file_diff
 from src.models import PRInfo
 from src.providers.base import ChangesSince, GitProvider, quote_path
 
+#: GitHub lists no more files than this for one pull request
+MAX_LISTED_FILES = 3000
+
 
 class GitHubProvider(GitProvider):
     """Git provider for GitHub."""
@@ -106,7 +109,7 @@ class GitHubProvider(GitProvider):
             return None
 
     def _diff_from_file_list(self, url: str) -> str:
-        """Put a very large diff together file by file. Lists up to 3000 files."""
+        """Put a very large diff together file by file."""
         chunks: List[str] = []
         params: Optional[Dict[str, Any]] = {"per_page": 100}
         while url:
@@ -121,6 +124,11 @@ class GitHubProvider(GitProvider):
                 ))
             url = response.links.get("next", {}).get("url")
             params = None
+        if len(chunks) >= MAX_LISTED_FILES:
+            # There may be more. Named as a file that is missing, so that the
+            # pull request doesn't pass for fully reviewed.
+            rest = f"everything after the first {MAX_LISTED_FILES} files"
+            chunks.append(build_file_diff(rest, rest, "", omitted=True))
         return "".join(chunks)
 
     def get_changes_since(self, repo_slug: str, base_sha: str, head_sha: str) -> ChangesSince:

@@ -7,6 +7,7 @@ from loguru import logger
 
 from src.ai_reviewer import AIReviewer
 from src.comments import detached_comment, inline_comment, summary_comment
+from src.config import ai_settings
 from src.diffs import matches_ignore_pattern, parse_diff
 from src.metrics import Metrics
 from src.models import PRInfo, ReviewResult, Ticket
@@ -21,6 +22,11 @@ MAX_ATTEMPTS = 3
 
 class StopReviewing(Exception):
     """No further reviews this time around. The reason is on the status board."""
+
+
+def review_key(slug: str, pr_id) -> str:
+    """One pull request's place on the status board, so that another one's success doesn't clear it."""
+    return f"review:{slug}#{pr_id}"
 
 
 class ReviewPipeline:
@@ -46,7 +52,12 @@ class ReviewPipeline:
 
     @property
     def engine(self) -> str:
-        return f"{self.reviewer.backend.name}/{self.reviewer.backend.model}"
+        """The model, and the settings that decide whether a review gets through."""
+        ai, rules = ai_settings(self.config), self.config["review"]
+        return (
+            f"{self.reviewer.backend.name}/{self.reviewer.backend.model} {ai.effort} {ai.max_output_tokens} "
+            f"{ai.max_steps} {rules['max_prompt_tokens']} {rules['max_file_tokens']}"
+        )
 
     def process(self, provider, pr: PRInfo, repo: Dict[str, Any]) -> Optional[ReviewResult]:
         """
@@ -78,9 +89,12 @@ class ReviewPipeline:
         files = [f for f in parse_diff(diff) if not matches_ignore_pattern(f.path, ignore)]
         earlier = self.state.get(slug, pr.id) or {}
         baseline = self.state.baseline(slug, pr.id) if self.config["review"]["incremental"] else None
-        scope = decide_scope(provider, slug, files, baseline, pr.source_commit)
+        scope = decide_scope(
+            provider, slug, files, baseline, pr.source_commit, earlier.get("left_out") or []
+        )
         if not scope.files:
             logger.info(f"PR #{pr.id} has no changes to review")
+            self.board.clear(review_key(slug, pr.id))
             self._record(slug, pr, "skipped", approvable=bool(earlier.get("approvable")))
             return None
 
@@ -97,16 +111,17 @@ class ReviewPipeline:
         posted, delivered = self._post(provider, slug, pr, result, scope)
         approvable = result.should_approve and (scope.whole or bool(earlier.get("approvable")))
         if delivered:
-            self.board.clear("comments")
+            self.board.clear(review_key(slug, pr.id))
             self.metrics.record_review(slug, pr, result, posted)
-            self._record(slug, pr, "success", posted, approvable=approvable)
+            left_out = [path for path, _ in result.left_out]
+            self._record(slug, pr, "success", posted, approvable=approvable, left_out=left_out)
             if repo.get("auto_approve") and approvable:
                 provider.approve_pull_request(slug, pr.id)
         else:
             # Recorded as failed rather than tried again: the review is paid
             # for, and a token without write access would fail every time
             message = f"Could not post the review of PR #{pr.id} in {slug}. Check that the token may comment."
-            self.board.report("comments", message)
+            self.board.report(review_key(slug, pr.id), message)
             self.metrics.record_review(slug, pr, result, 0, status="failed")
             self._record(slug, pr, "failed", error=message)
         return result
@@ -149,7 +164,7 @@ class ReviewPipeline:
             )
             return
         self._attempts.pop(key, None)
-        self.board.report("ai", f"The review of PR #{pr.id} in {slug} failed: {result.error}")
+        self.board.report(review_key(slug, pr.id), f"The review of PR #{pr.id} in {slug} failed: {result.error}")
         self._record(slug, pr, "failed", error=result.error)
 
     def _post(self, provider, slug: str, pr: PRInfo, result: ReviewResult, scope) -> Tuple[int, bool]:
@@ -177,8 +192,9 @@ class ReviewPipeline:
 
     def _record(
         self, slug: str, pr: PRInfo, status: str, comments: int = 0,
-        error: Optional[str] = None, approvable: bool = False,
+        error: Optional[str] = None, approvable: bool = False, left_out: Optional[List[str]] = None,
     ) -> None:
         self.state.record(
-            slug, pr.id, pr.source_commit, status, comments, pr.ticket_keys, error, self.engine, approvable
+            slug, pr.id, pr.source_commit, status, comments, pr.ticket_keys, error, self.engine, approvable,
+            left_out,
         )

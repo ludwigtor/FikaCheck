@@ -14,6 +14,7 @@ import main as reviewer
 import review_pr
 from src.app import App
 from src.demo import HEAD, PULL_REQUEST, SLUG, DemoProvider, answer, demo_backend
+from src.llm.base import LLMError
 from src.llm.scripted import ScriptedBackend
 from src.providers import PROVIDER_CLASSES
 from src.state_manager import StateManager
@@ -102,10 +103,25 @@ def test_a_broken_config_keeps_the_last_good_one(host):
     write_config()
     already_known()
     app = App(backend=ScriptedBackend([answer()]))
+    Path("config.yaml").write_text("ai: false")
+    app.reload_config()
+    assert "last working version" in problems()[0]
     Path("config.yaml").write_text("repositories: [")
     assert len(app.poll()) == 1
     assert "last working version" in problems()[0]
     write_config()
+    app.poll()
+    assert problems() == []
+
+
+def test_the_warning_about_a_failed_review_goes_when_the_pull_request_closes(host):
+    write_config()
+    already_known()
+    app = App(backend=ScriptedBackend([LLMError("permanent", "declined")]))
+    app.poll()
+    app.poll()
+    assert "declined" in problems()[0]
+    host.prs = []
     app.poll()
     assert problems() == []
 

@@ -115,6 +115,16 @@ def test_every_attempt_is_counted_when_another_model_takes_over(server, make):
     assert [b.type for b in talk.messages[1]["content"]] == ["fallback", "tool_use"]
 
 
+def test_tool_calls_from_before_a_switch_are_not_answered(server, make):
+    """Their calls are not in the history, and a result without one is refused."""
+    switch = {"type": "fallback", "from": {"model": "claude-opus-5-6"}, "to": {"model": "claude-opus-4-8"}}
+    late = {**TOOL, "id": "toolu_2"}
+    server.on("POST", PATH, stream(TOOL, switch, late, stop="tool_use"), headers=SSE)
+    talk = start(make())
+    assert [call.id for call in talk.step().tool_calls] == ["toolu_2"]
+    assert [b.id for b in talk.messages[1]["content"] if b.type == "tool_use"] == ["toolu_2"]
+
+
 @pytest.mark.parametrize("model, settings, expected", [
     ("claude-opus-5-6", {}, True),
     ("claude-sonnet-5-6", {}, True),

@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import requests
 import yaml
 from loguru import logger
 
@@ -45,7 +46,7 @@ from src.status_board import StatusBoard
 from src.tickets import create_ticket_provider
 
 SETTINGS_FILE = ".github/fikacheck.yml"
-BOT = "github-actions[bot]"
+BOT = "github-actions[bot]"  # who comments with the token every run gets
 FAIL_ON = {"critical": ("critical",), "warning": ("critical", "warning"), "never": ()}
 RETRY_PAUSE_SECONDS = 20
 
@@ -57,12 +58,37 @@ class CannotReview(Exception):
 class ActionProvider(GitHubProvider):
     """Keeps one summary per pull request and doesn't repeat itself."""
 
+    def __init__(self, config: Dict[str, Any]):
+        super().__init__(config)
+        self._login: Optional[str] = None
+        self._inline_before: Optional[List[Dict[str, Any]]] = None
+
+    def settings_text(self, repo_slug: str, branch: str) -> Optional[str]:
+        """The settings file, or None if there is none. Raises if GitHub couldn't say."""
+        url = f"{self.base_url}/repos/{self._repo_path(repo_slug)}/contents/{SETTINGS_FILE}"
+        headers = {**self.headers, "Accept": "application/vnd.github.raw+json"}
+        response = self._request("GET", url, headers=headers, params={"ref": branch}, timeout=20)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return self._text(response)
+
+    def _author(self) -> str:
+        """Who our comments are from. Only a personal token may ask GitHub that."""
+        if self._login is None:
+            try:
+                self._login = self._get_json(f"{self.base_url}/user", timeout=10)["login"]
+            except Exception:
+                self._login = BOT
+        return self._login
+
     def _own(self, url: str) -> List[Dict[str, Any]]:
+        author = self._author()
         comments, params = [], {"per_page": 100}
         while url:
             response = self._request("GET", url, params=params, timeout=15)
             response.raise_for_status()
-            comments += [c for c in response.json() if (c.get("user") or {}).get("login") == BOT]
+            comments += [c for c in response.json() if (c.get("user") or {}).get("login") == author]
             url, params = response.links.get("next", {}).get("url"), None
         return comments
 
@@ -94,13 +120,25 @@ class ActionProvider(GitHubProvider):
         def kind(text: str) -> str:  # "🔴 **Security"
             return text.split(":", 1)[0]
 
-        url = f"{self.base_url}/repos/{self._repo_path(repo_slug)}/pulls/{pr_id}/comments"
-        for earlier in self._earlier(url):
-            # GitHub moves `line` along as the code around it changes
-            if (earlier.get("path"), earlier.get("line")) == (file_path, line_number) \
-                    and kind(earlier.get("body") or "") == kind(comment):
-                logger.info(f"Already commented on {file_path}:{line_number}")
-                return True
+        def title(text: str) -> str:
+            return text.split("\n", 1)[0]
+
+        if self._inline_before is None:  # from earlier runs, not from this one
+            url = f"{self.base_url}/repos/{self._repo_path(repo_slug)}/pulls/{pr_id}/comments"
+            self._inline_before = self._earlier(url)
+        # GitHub moves `line` along as the code around it changes. The model
+        # words the same finding differently each time, so the title may differ,
+        # but each earlier comment only stands for one finding.
+        same = [
+            c for c in self._inline_before
+            if (c.get("path"), c.get("line")) == (file_path, line_number)
+            and kind(c.get("body") or "") == kind(comment)
+        ]
+        if same:
+            same.sort(key=lambda c: title(c.get("body") or "") != title(comment))
+            self._inline_before.remove(same[0])
+            logger.info(f"Already commented on {file_path}:{line_number}")
+            return True
         return super().post_inline_comment(repo_slug, pr_id, file_path, line_number, comment, **position)
 
 
@@ -115,8 +153,12 @@ def read_event() -> Tuple[str, PRInfo, bool]:
     return slug, GitHubProvider._parse_pr_data(data), head_repo != slug
 
 
-def read_settings(provider: GitHubProvider, slug: str, branch: str) -> Dict[str, Any]:
-    text = provider.get_file_content(slug, SETTINGS_FILE, branch)
+def read_settings(provider: ActionProvider, slug: str, branch: str) -> Dict[str, Any]:
+    try:
+        text = provider.settings_text(slug, branch)
+    except requests.RequestException as e:
+        # Going on with the defaults could mean a milder review than chosen
+        raise CannotReview(f"{SETTINGS_FILE} could not be read: {provider._explain(e)}") from e
     try:
         raw = yaml.safe_load(text) if text else {}
     except yaml.YAMLError as e:
@@ -210,8 +252,13 @@ def verdict(result: Optional[ReviewResult], fail_on: str) -> Tuple[bool, str]:
     if blocking:
         titles = "; ".join(f"{i.title} ({i.file_path})" for i in blocking[:5])
         return False, f"{len(blocking)} finding(s) to fix before merging: {titles}"
-    note = f", {len(result.left_out)} files not reviewed" if result.left_out else ""
-    return True, f"No blocking findings{note}"
+    if result.left_out:
+        paths = ", ".join(path for path, _ in result.left_out[:5])
+        return False, (
+            f"{len(result.left_out)} file(s) could not be reviewed: {paths}. Split the pull request, or change "
+            f"review.max_prompt_tokens, max_file_tokens or ignore_files in {SETTINGS_FILE}."
+        )
+    return True, "No blocking findings"
 
 
 def annotate(level: str, message: str) -> None:

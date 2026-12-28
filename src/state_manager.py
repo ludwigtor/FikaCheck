@@ -22,7 +22,9 @@ class StateManager:
     baseline_sha  the newest commit whose code has actually been reviewed.
                   A failed review keeps the older baseline, so the next one
                   covers what it missed.
-    engine        model used. A failed review is tried again after a change.
+    left_out      changed files the reviews up to baseline_sha had no room for
+    engine        model and settings used. A failed review is tried again when
+                  they change.
     approvable    no blocking findings so far, in this or earlier reviews
     """
 
@@ -99,13 +101,16 @@ class StateManager:
         error: Optional[str] = None,
         engine: str = "",
         approvable: bool = False,
+        left_out: Optional[List[str]] = None,
     ) -> None:
         reviewed = status in ("success", "skipped")
+        earlier = self.get(slug, pr_id) or {}
         self.state.setdefault(slug, {})[pr_id] = {
             "pr_id": pr_id,
             "head_sha": head_sha,
             "status": status,
             "baseline_sha": head_sha if reviewed else self.baseline(slug, pr_id),
+            "left_out": (left_out if reviewed else earlier.get("left_out")) or [],
             "reviewed_at": now_text(),
             "ticket_keys": ticket_keys or [],
             "comment_count": comment_count,

@@ -10,6 +10,7 @@ from conftest import SECRET_VARS
 
 from src import action
 from src.comments import HEADER
+from src.config import ConfigError
 from src.demo import DIFF, FILES, HEAD, answer, archive_of, finding, lookup
 from src.llm.base import LLMError
 from src.llm.scripted import ScriptedBackend
@@ -73,6 +74,13 @@ def test_a_clean_review_lets_it_through(github, capsys):
 def test_what_blocks_can_be_chosen(github, monkeypatch, fail_on, code):
     monkeypatch.setenv("FIKACHECK_FAIL_ON", fail_on)
     assert run(LOOK, answer(finding(severity="warning"))) == code
+
+
+def test_a_partly_reviewed_pull_request_does_not_pass(github, capsys):
+    text = "review: {max_file_tokens: 130}\n"
+    github.on("GET", f"{REPO}/contents/.github/fikacheck.yml", text)
+    assert run(answer()) == 1
+    assert "could not be reviewed: shop/orders.py" in capsys.readouterr().out
 
 
 def test_a_misspelled_limit_does_not_open_the_gate(github, monkeypatch):
@@ -167,6 +175,39 @@ def test_the_next_push_updates_instead_of_repeating(github):
     assert len(edits) == 1 and edits[0][0].endswith("/issues/comments/2") and "1 issue found" in edits[0][1]
 
 
+def comment_on(github, before, *findings, token_owner=None):
+    """Runs a review and returns the titles of the new line comments."""
+    if token_owner:
+        github.on("GET", "/user", {"login": token_owner})
+    path = f"{REPO}/pulls/7/comments"
+    bot = {"login": token_owner} if token_owner else BOT
+
+    def so_far(_):  # like GitHub, with what this run has just posted
+        return before + [{"user": bot, **c["body"]} for c in github.calls("POST", path)]
+
+    github.routes[("GET", path)] = [(200, {}, so_far)]
+    run(LOOK, answer(*findings))
+    posted = github.calls("POST", path)
+    return [c["body"]["body"].split("\n")[0] for c in posted]
+
+
+def test_two_findings_on_one_line_are_both_posted(github):
+    first, second = finding(title="First"), finding(title="Second")
+    assert len(comment_on(github, [], first, second)) == 2
+
+
+def test_one_earlier_comment_only_stands_for_one_finding(github):
+    before = [{"user": BOT, "path": "shop/orders.py", "line": 8, "body": "🔴 **Security: First**"}]
+    posted = comment_on(github, before, finding(title="First"), finding(title="Second"))
+    assert posted == ["🔴 **Security: Second**"]
+
+
+@pytest.mark.parametrize("author, new", [("sam", 0), ("github-actions[bot]", 1)])
+def test_a_personal_token_recognises_its_own_comments(github, author, new):
+    before = [{"user": {"login": author}, "path": "shop/orders.py", "line": 8, "body": "🔴 **Security: x**"}]
+    assert len(comment_on(github, before, finding(), token_owner="sam")) == new
+
+
 # -- settings ----------------------------------------------------------------------
 
 
@@ -198,10 +239,17 @@ def test_the_vendor_follows_from_the_key_or_model(github, monkeypatch, keys, mod
     assert settings(github, text)["ai"]["provider"] == expected
 
 
-@pytest.mark.parametrize("text", ["a: [", "- list", "ai: {effort: extreme}"])
+@pytest.mark.parametrize("text", ["a: [", "- list", "ai: {effort: extreme}", "ai: false"])
 def test_broken_settings_are_refused(github, text):
-    with pytest.raises(action.CannotReview):
+    with pytest.raises((action.CannotReview, ConfigError)):
         settings(github, text)
+
+
+@pytest.mark.parametrize("status", [403, 503])
+def test_settings_that_cannot_be_read_are_not_taken_for_none(github, capsys, status):
+    github.on("GET", f"{REPO}/contents/.github/fikacheck.yml", {"message": "no"}, status=status)
+    assert run(answer()) == 1
+    assert "fikacheck.yml could not be read" in capsys.readouterr().out
 
 
 # -- the log -----------------------------------------------------------------------

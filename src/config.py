@@ -145,7 +145,9 @@ def with_defaults(raw: Dict[str, Any]) -> Dict[str, Any]:
     for section, value in raw.items():
         if value is None:
             continue
-        if isinstance(value, dict) and isinstance(config.get(section), dict):
+        if isinstance(config.get(section), dict):
+            if not isinstance(value, dict):
+                raise ConfigError(f"'{section}' should be a section of `key: value` settings")
             config[section].update(value)
         else:
             config[section] = value

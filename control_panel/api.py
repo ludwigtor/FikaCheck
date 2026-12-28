@@ -109,6 +109,7 @@ def load_raw_config() -> dict:
     """The file as written. This is what gets saved back, without defaults."""
     try:
         config = read_config_file(CONFIG_PATH)
+        with_defaults(config)  # raises if a section isn't one
     except (ConfigError, OSError) as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     if not isinstance(config.get("repositories"), list):
@@ -160,9 +161,13 @@ def list_repos(days: int = 30) -> List[dict]:
     by_repo: Dict[str, List[dict]] = {}
     for entry in metrics.reviews(days if days > 0 else None):
         by_repo.setdefault(entry.get("repo"), []).append(entry)
+    config = load_raw_config()
+    default = with_defaults(config)["git"].get("default_provider") or "github"
     return [
-        {**repo, "stats": summarize(by_repo.get(repo.get("slug"), []))}
-        for repo in load_raw_config()["repositories"]
+        # The provider in use, also when the file leaves it to the default. The
+        # panel sends it back when saving, and would otherwise have to guess.
+        {**repo, "provider": repo.get("provider") or default, "stats": summarize(by_repo.get(repo.get("slug"), []))}
+        for repo in config["repositories"]
     ]
 
 

@@ -7,7 +7,7 @@ retired model or an expired token becomes visible without reading logs.
 
 import json
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Iterable
 
 from loguru import logger
 
@@ -36,6 +36,12 @@ class StatusBoard:
         if self.problems.pop(key, None):
             logger.info(f"Working again: {key}")
             self._save()
+
+    def keep_only(self, prefix: str, keys: Iterable[str]) -> None:
+        """Clear the problems starting with prefix, except these."""
+        keep = set(keys)
+        for key in [k for k in self.problems if k.startswith(prefix) and k not in keep]:
+            self.clear(key)
 
     def polled(self) -> None:
         self.last_poll_at = now_text()

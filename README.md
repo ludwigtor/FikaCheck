@@ -62,7 +62,7 @@ jobs:
           # or openai-api-key, and optionally model, effort and fail-on
 ```
 
-The check fails on critical findings, and when the review couldn't be done. To block merging, add a branch ruleset that requires the status check `FikaCheck`. Give yourself bypass permission, for the day the AI service is down.
+The check fails on critical findings, and when all or part of the pull request couldn't be reviewed. To block merging, add a branch ruleset that requires the status check `FikaCheck`. Give yourself bypass permission, for the day the AI service is down.
 
 Every push is reviewed in full. Pull requests from forks don't get your key, so the check fails there. Settings can go in `.github/fikacheck.yml`, in the same format as `config.yaml`.
 

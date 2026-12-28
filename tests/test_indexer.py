@@ -11,6 +11,10 @@ from src.indexer import IndexingStopped, IndexSchedule, RepoIndexer
 from src.metrics import Metrics
 
 
+class NotFound(Exception):
+    status_code = 404
+
+
 class FakeOpenAI:
     """Just enough of the files and vector store APIs, kept in memory."""
 
@@ -38,6 +42,8 @@ class FakeOpenAI:
         self.attached[file_id] = attributes["path"]
 
     def _detach(self, vector_store_id, file_id):
+        if file_id not in self.attached:
+            raise NotFound()
         del self.attached[file_id]
 
     def _list(self, vector_store_id, limit):
@@ -77,6 +83,27 @@ def test_uploads_everything_once_then_only_what_changed(indexer, openai):
     provider.files, provider.head = {"a.py": "a = 1"}, "e" * 40
     indexer.index_repo("me/app", "main", provider)
     assert list(openai.attached.values()) == ["a.py"]
+
+
+def test_old_files_that_would_not_go_away_are_removed_later(indexer, openai):
+    provider = DemoProvider(files={"a.py": "a = 1"})
+    indexer.index_repo("me/app", "main", provider)
+    delete = openai.files.delete
+
+    def refuse(file_id):
+        raise RuntimeError("try later")
+
+    openai.files.delete = refuse
+    provider.files, provider.head = {"a.py": "a = 2"}, "f" * 40
+    indexer.index_repo("me/app", "main", provider)
+    assert len(openai.uploaded) == 2
+
+    openai.files.delete = delete
+    indexer.index_repo("me/app", "main", provider)  # the branch hasn't moved
+    # Detached the first time, so this time the store says 404
+    assert len(openai.uploaded) == 1 and list(openai.attached.values()) == ["a.py"]
+    manifest = json.loads(next(indexer.manifests.glob("*.json")).read_text())
+    assert manifest["leftover"] == []
 
 
 def test_a_store_with_unknown_contents_is_emptied_first(indexer, openai):

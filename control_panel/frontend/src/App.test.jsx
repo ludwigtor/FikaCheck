@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import App from './App';
 import { sortRepos } from './ReposPage';
@@ -76,6 +76,48 @@ test('reviews can be narrowed down', async () => {
   expect(screen.getByText('Broken one')).toBeTruthy(); // failures are never hidden
   fireEvent.click(screen.getByRole('button', { name: 'All time' }));
   await waitFor(() => expect(calls.some((c) => c.url === '/api/reviews?days=0&limit=500')).toBe(true));
+});
+
+test('a slow answer does not replace a newer one', async () => {
+  render(<App />);
+  await screen.findByText('28 pull requests reviewed, 1 issue found.');
+  const totals = answers['/api/dashboard'];
+  let finish;
+  const usual = fetch.getMockImplementation();
+  fetch.mockImplementation(async (url, options) => {
+    if (url === '/api/dashboard?days=0') {
+      await new Promise((resolve) => { finish = resolve; });
+      return { ok: true, status: 200, json: async () => ({ ...totals, prs_reviewed: 999 }) };
+    }
+    return usual(url, options);
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'All time' }));
+  await waitFor(() => expect(finish).toBeTruthy());
+  answers['/api/dashboard'] = { ...totals, prs_reviewed: 30 };
+  fireEvent.click(screen.getByRole('button', { name: '30 days' }));
+  await screen.findByText('30 pull requests reviewed, 1 issue found.');
+  await act(async () => { finish(); });
+  expect(screen.queryByText(/999/)).toBeNull();
+});
+
+test('the keyboard stays in the form and returns afterwards', async () => {
+  render(<App />);
+  await open('Repositories');
+  const edit = await screen.findByRole('button', { name: 'Edit Repo 1' });
+  edit.focus();
+  fireEvent.click(edit);
+  const form = screen.getByRole('dialog');
+  expect(document.activeElement).toBe(form);
+  const close = within(form).getByRole('button', { name: 'Close' });
+  const remove = within(form).getByRole('button', { name: 'Remove' });
+  fireEvent.keyDown(form, { key: 'Tab', shiftKey: true });
+  expect(document.activeElement).toBe(remove);
+  fireEvent.keyDown(remove, { key: 'Tab' });
+  expect(document.activeElement).toBe(close);
+  fireEvent.click(close);
+  expect(document.activeElement).toBe(edit);
+  fireEvent.click(screen.getByRole('button', { name: 'Add repository' }));
+  expect(document.activeElement).toBe(screen.getByLabelText(/^Path/));
 });
 
 test('a repository leads to its reviews', async () => {

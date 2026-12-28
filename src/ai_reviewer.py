@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 from src.code_search import SemanticIndex
+from src.config import ai_settings
 from src.diffs import FileDiff, estimate_tokens, select_files
 from src.findings import UnreadableAnswer, parse_answer, select_findings
 from src.llm.base import LLMBackend, LLMError, Usage
@@ -86,7 +87,7 @@ class AIReviewer:
         """Run the conversation to its final answer. Adds to `usage` as it goes."""
         conversation = self.backend.start(system, tools.definitions, ANSWER_SCHEMA)
         conversation.send(request)
-        max_steps = max(2, self.config["ai"]["max_steps"])
+        max_steps = max(2, ai_settings(self.config).max_steps)
         reminded = retried = False
         mode = "required"
 

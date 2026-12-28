@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { apiFetch } from './api';
 
 const SLUG_HINTS = {
@@ -6,6 +6,29 @@ const SLUG_HINTS = {
   gitlab: 'group/project, subgroups included',
   bitbucket: 'the name in your workspace',
 };
+
+// Keeps the keyboard inside the dialog, and gives focus back when it closes
+function useDialogFocus(dialog) {
+  const [opener] = useState(() => document.activeElement);
+  useEffect(() => {
+    (dialog.current.querySelector('[data-autofocus]') || dialog.current).focus();
+    const onTab = (e) => {
+      if (e.key !== 'Tab' || !dialog.current) return;
+      const fields = [...dialog.current.querySelectorAll('button, input, select, textarea')].filter((f) => !f.disabled);
+      const at = fields.indexOf(document.activeElement);
+      const next = e.shiftKey ? (at <= 0 && fields.at(-1)) : ((at < 0 || at === fields.length - 1) && fields[0]);
+      if (next) {
+        e.preventDefault();
+        next.focus();
+      }
+    };
+    window.addEventListener('keydown', onTab);
+    return () => {
+      window.removeEventListener('keydown', onTab);
+      opener?.focus?.();
+    };
+  }, [dialog, opener]);
+}
 
 function RepoDrawer({ repo, onClose, onSave, onRemove }) {
   const isNew = !repo.slug;
@@ -21,6 +44,8 @@ function RepoDrawer({ repo, onClose, onSave, onRemove }) {
   const [stack, setStack] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  const dialog = useRef(null);
+  useDialogFocus(dialog);
 
   useEffect(() => {
     const onKey = (e) => e.key === 'Escape' && onClose();
@@ -71,7 +96,7 @@ function RepoDrawer({ repo, onClose, onSave, onRemove }) {
   const title = isNew ? 'Add repository' : `Edit ${repo.name || repo.slug}`;
   return (
     <div className="drawer-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <form className="drawer" role="dialog" aria-modal="true" aria-label={title} onSubmit={submit}>
+      <form className="drawer" role="dialog" aria-modal="true" aria-label={title} onSubmit={submit} ref={dialog} tabIndex={-1}>
         <header>
           <h2>{title}</h2>
           <button type="button" className="text-button" onClick={onClose}>Close</button>
@@ -88,7 +113,7 @@ function RepoDrawer({ repo, onClose, onSave, onRemove }) {
           </label>
           <label className="field">
             <span>Path</span>
-            <input {...field('slug')} required disabled={!isNew} autoFocus={isNew} />
+            <input {...field('slug')} required disabled={!isNew} data-autofocus={isNew || undefined} />
             <small>{isNew ? `For example ${SLUG_HINTS[values.provider]}` : 'To change it, add the repository again.'}</small>
           </label>
           <label className="field">

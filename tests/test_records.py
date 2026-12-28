@@ -129,6 +129,13 @@ def test_mistakes_are_explained(raw, level, text):
     assert any(found == level and text in message for found, message in problems(raw))
 
 
+@pytest.mark.parametrize("section", ["ai", "polling", "review", "git"])
+def test_a_section_must_be_a_section(section):
+    with pytest.raises(ConfigError, match=f"'{section}' should be a section"):
+        with_defaults({section: False})
+    assert problems({section: None}) == []
+
+
 def test_a_config_from_the_first_version_still_works():
     raw = {"ai": {"provider": "openai", "model": "gpt-6-luna", "max_tokens": 30000, "prompt_generator_model": "gpt-4o"}}
     assert ai_settings(with_defaults(raw)).max_output_tokens == 30000

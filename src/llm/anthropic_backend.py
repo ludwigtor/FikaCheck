@@ -126,8 +126,9 @@ class AnthropicConversation(Conversation):
         if stop is None:
             raise LLMError("transient", f"Claude stopped unexpectedly ({message.stop_reason})")
         # A response that broke off is thrown away, not built upon
+        content = replayable(message.content)
         if stop in ("done", "tools"):
-            self.messages.append({"role": "assistant", "content": replayable(message.content)})
+            self.messages.append({"role": "assistant", "content": content})
 
         return Turn(
             stop=stop,
@@ -136,7 +137,7 @@ class AnthropicConversation(Conversation):
                 ToolCall(id=b.id, name=b.name, arguments=dict(b.input))
                 if isinstance(b.input, dict)
                 else ToolCall(id=b.id, name=b.name, arguments={}, invalid="arguments are not an object")
-                for b in message.content if b.type == "tool_use"
+                for b in content if b.type == "tool_use"  # each needs its call in the history
             ] if stop == "tools" else [],
             usage=self._read_usage(message),
             model=message.model,

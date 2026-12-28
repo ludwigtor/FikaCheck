@@ -17,7 +17,7 @@ from src.indexer import IndexSchedule, RepoIndexer
 from src.llm import LLMBackend, LLMError, create_backend
 from src.metrics import Metrics
 from src.models import ReviewResult
-from src.pipeline import ReviewPipeline, StopReviewing
+from src.pipeline import ReviewPipeline, StopReviewing, review_key
 from src.providers import get_provider_for_repo
 from src.runtime_state import is_paused
 from src.state_manager import StateManager
@@ -178,6 +178,7 @@ class App:
 
         # With drafts: they are still open and must keep their history
         self.state.forget_closed(slug, [pr.id for pr in prs])
+        self.board.keep_only(review_key(slug, ""), [review_key(slug, pr.id) for pr in prs])
         if self.config["polling"]["skip_drafts"]:
             prs = [pr for pr in prs if pr.state != "DRAFT"]
 

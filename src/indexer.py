@@ -82,6 +82,9 @@ class RepoIndexer:
         store_id = stores.get(slug)
         manifest = self._read_manifest(slug, store_id) if store_id else None
         if manifest and manifest.get("head") == head and not force:
+            if manifest.get("leftover"):
+                self._remove_leftover(store_id, manifest)
+                atomic_write_json(self._manifest_path(slug), manifest)
             logger.debug(f"Index of {slug} is up to date")
             return store_id
 
@@ -92,6 +95,7 @@ class RepoIndexer:
         if not contents:
             raise RuntimeError("found no source files to index")
 
+        leftover = (manifest or {}).get("leftover") or []
         if not store_id:
             store_id = self.client.vector_stores.create(name=f"fikacheck-{slug.replace('/', '-')}").id
             # Saved at once. If this waited until the end, a crash halfway
@@ -105,7 +109,7 @@ class RepoIndexer:
             empty_store(self.client, store_id)
             manifest = None
 
-        manifest = manifest or {"store_id": store_id, "files": {}}
+        manifest = manifest or {"store_id": store_id, "files": {}, "leftover": leftover}
         manifest["head"] = None  # until everything below is done
         self._update(slug, branch, store_id, manifest, contents)
         manifest["head"] = head
@@ -122,9 +126,9 @@ class RepoIndexer:
         characters, failed = 0, []
         save = lambda: atomic_write_json(self._manifest_path(slug), manifest)  # noqa: E731
         try:
+            self._remove_leftover(store_id, manifest)
             for path in gone:
-                self._remove(store_id, indexed[path]["file_id"])
-                del indexed[path]
+                self._replace(store_id, manifest, path, None)
 
             with ThreadPoolExecutor(UPLOAD_THREADS) as pool:
                 for start in range(0, len(changed), 50):
@@ -136,9 +140,7 @@ class RepoIndexer:
                         if error:
                             failed.append(f"{path}: {error}")
                             continue
-                        if path in indexed:
-                            self._remove(store_id, indexed[path]["file_id"])
-                        indexed[path] = {"hash": hashes[path], "file_id": file_id}
+                        self._replace(store_id, manifest, path, {"hash": hashes[path], "file_id": file_id})
                         characters += len(contents[path])
                     save()
         finally:
@@ -168,18 +170,33 @@ class RepoIndexer:
                 self._delete_file(file_id)
             return None, str(e)
 
-    def _remove(self, store_id: str, file_id: str) -> None:
-        try:
-            self.client.vector_stores.files.delete(vector_store_id=store_id, file_id=file_id)
-        except Exception as e:
-            logger.debug(f"Could not detach {file_id}: {e}")
-        self._delete_file(file_id)
+    def _replace(self, store_id: str, manifest: dict, path: str, entry: Optional[dict]) -> None:
+        """Swap what the index has for a path. A file that won't go away is noted for next time."""
+        old = manifest["files"].pop(path, None)
+        if entry:
+            manifest["files"][path] = entry
+        if old and not self._remove(store_id, old["file_id"]):
+            manifest.setdefault("leftover", []).append(old["file_id"])
 
-    def _delete_file(self, file_id: str) -> None:
-        try:
-            self.client.files.delete(file_id)
-        except Exception as e:
-            logger.debug(f"Could not delete file {file_id}: {e}")
+    def _remove_leftover(self, store_id: str, manifest: dict) -> None:
+        manifest["leftover"] = [i for i in manifest.get("leftover") or [] if not self._remove(store_id, i)]
+
+    def _remove(self, store_id: str, file_id: str) -> bool:
+        """Whether the file is gone, from the search and from the account's storage."""
+        detached = _gone(lambda: self.client.vector_stores.files.delete(vector_store_id=store_id, file_id=file_id))
+        return self._delete_file(file_id) and detached
+
+    def _delete_file(self, file_id: str) -> bool:
+        return _gone(lambda: self.client.files.delete(file_id))
+
+
+def _gone(delete: Callable[[], Any]) -> bool:
+    try:
+        delete()
+        return True
+    except Exception as e:
+        logger.debug(f"Could not remove an old file from the index: {e}")
+        return getattr(e, "status_code", None) == 404  # already gone
 
 
 def empty_store(client, store_id: str) -> int:

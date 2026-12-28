@@ -29,8 +29,8 @@ class Bench:
             StatusBoard(), clock=lambda: self.now,
         )
 
-    def run(self, sha=HEAD, **repo):
-        pr = PULL_REQUEST.model_copy(deep=True, update={"source_commit": sha})
+    def run(self, sha=HEAD, pr_id=PULL_REQUEST.id, **repo):
+        pr = PULL_REQUEST.model_copy(deep=True, update={"source_commit": sha, "id": pr_id})
         return self.pipeline.process(self.provider, pr, {**REPO, **repo})
 
     @property
@@ -128,6 +128,28 @@ def test_a_failed_review_is_tried_again_with_another_model(bench):
     assert b.run().status == "success"
 
 
+def test_a_failed_review_is_tried_again_with_other_settings(bench):
+    b = bench(LLMError("permanent", "Raise ai.max_output_tokens"), answer())
+    b.run()
+    b.config["ai"]["max_output_tokens"] = 64000
+    assert b.run().status == "success"
+
+
+def test_another_pull_request_does_not_clear_the_warning(bench):
+    b = bench(LLMError("permanent", "declined"), answer(), answer())
+    b.run()
+    b.run(pr_id=8)
+    assert len(b.problems) == 1 and "PR #7" in b.problems[0]
+    b.run(NEXT)
+    assert b.problems == []
+
+
+def test_a_number_in_quotes_works(bench):
+    b = bench(answer())
+    b.config["ai"]["max_steps"] = "3"
+    assert b.run().status == "success"
+
+
 def test_the_tokens_of_a_failed_review_are_logged(bench):
     b = bench(LOOK, LLMError("permanent", "no"))
     b.run()
@@ -168,6 +190,31 @@ def test_other_peoples_work_in_a_merge_is_left_out(bench):
     request = b.backend.conversations[1].sent[0]
     assert "unrelated" not in request and "import os" not in request
     assert "find_orders(customer, status)" in request and "README.md" not in request
+
+
+@pytest.mark.parametrize("kind", ["linear", "merged"])
+def test_files_that_were_left_out_come_along_next_time(bench, kind):
+    b = bench(answer(), answer(), answer())
+    b.config["review"]["max_file_tokens"] = 130
+    b.run()
+    assert b.entry["left_out"] == ["shop/orders.py"]
+    b.config["review"]["max_file_tokens"] = 25000
+    readme = build_file_diff("README.md", "README.md", "@@ -1 +1,2 @@\n # Shop\n+More\n")
+    b.provider.changes = ChangesSince(kind, readme)
+    b.run(NEXT)
+    request = b.backend.conversations[1].sent[0]
+    assert "find_orders(customer, status)" in request and "README.md" in request
+    assert b.entry["left_out"] == []
+    b.run("e" * 40)
+    assert "find_orders(customer, status)" not in b.backend.conversations[2].sent[0]
+
+
+def test_a_failed_review_does_not_forget_what_was_left_out(bench):
+    b = bench(answer(), LLMError("permanent", "no"))
+    b.config["review"]["max_file_tokens"] = 130
+    b.run()
+    b.run(NEXT)
+    assert (b.entry["status"], b.entry["left_out"]) == ("failed", ["shop/orders.py"])
 
 
 def test_a_rebase_means_a_full_review(bench):
