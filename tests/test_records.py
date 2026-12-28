@@ -1,7 +1,7 @@
 """State, metrics, configuration and ticket keys."""
 
 import json
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -63,6 +63,21 @@ def test_totals():
     assert totals["hours_saved_estimate"] == 0.5  # 30 + 2 minutes
     assert totals["by_severity"] == {"warning": 1} and totals["by_category"] == {"bug": 1}
     assert metrics.reviews_in_last_hour() == 3
+
+
+def test_the_last_hour_is_right_in_every_time_zone(monkeypatch):
+    now = datetime.now().astimezone()
+    tokyo = timezone(timedelta(hours=9))
+    entries = [
+        (now - timedelta(minutes=50)).astimezone(tokyo).isoformat(),
+        (now - timedelta(minutes=70)).astimezone(tokyo).isoformat(),
+        (now - timedelta(minutes=50)).replace(tzinfo=None).isoformat(),  # from earlier versions
+        (now - timedelta(minutes=70)).replace(tzinfo=None).isoformat(),
+        "damaged",
+        None,
+    ]
+    monkeypatch.setattr(Metrics, "reviews", lambda self, days: [{"timestamp": t} for t in entries])
+    assert Metrics().reviews_in_last_hour() == 2
 
 
 def test_old_entries_count_too():

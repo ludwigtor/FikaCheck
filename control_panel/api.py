@@ -29,6 +29,7 @@ from src.metrics import Metrics, is_completed, summarize
 from src.prompts import GENERATOR_PROMPT
 from src.runtime_state import is_paused, set_paused
 from src.status_board import read_status
+from src.times import parse_time
 
 load_dotenv(".env")
 
@@ -178,7 +179,7 @@ def list_reviews(repo: Optional[str] = None, days: int = 30, limit: int = 100) -
             "pr_id": e.get("pr_id"),
             "title": e.get("title") or "",
             "commit": (e.get("commit") or "")[:7],
-            "timestamp": e.get("timestamp"),
+            "timestamp": parse_time(e.get("timestamp")),
             "ok": is_completed(e),
             "comments": e.get("comments") or 0,
             "findings": e.get("findings") or {},

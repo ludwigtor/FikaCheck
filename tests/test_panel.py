@@ -1,3 +1,5 @@
+import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -69,6 +71,22 @@ def test_dashboard_and_reviews(client):
     assert client.get("/api/repos").json()[0]["stats"]["reviews"] == 1
     (review,) = client.get("/api/reviews", params={"repo": "me/shop"}).json()
     assert review["url"] == "https://github.com/me/shop/pull/7" and review["title"] == PULL_REQUEST.title
+
+
+def test_times_have_a_time_zone(client):
+    """Without one the browser takes the container's UTC for local time."""
+    record()
+    board = StatusBoard()
+    board.report("ai", "No key")
+    board.polled()
+    old = datetime(2026, 7, 1, 23, 30)  # as earlier versions saved it
+    Path("metrics/reviews_2026-07-01.jsonl").write_text(json.dumps({"repo": "me/shop", "timestamp": old.isoformat()}))
+
+    status = client.get("/api/reviewer/status").json()
+    new_review, old_review = client.get("/api/reviews", params={"days": 0}).json()
+    texts = [status["last_poll_at"], status["problems"][0]["since"], new_review["timestamp"], old_review["timestamp"]]
+    assert all(datetime.fromisoformat(text).tzinfo for text in texts)
+    assert datetime.fromisoformat(old_review["timestamp"]) == old.astimezone()
 
 
 @pytest.mark.parametrize("provider, git, slug, url", [

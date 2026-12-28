@@ -6,13 +6,13 @@ retired model or an expired token becomes visible without reading logs.
 """
 
 import json
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict
 
 from loguru import logger
 
 from src.jsonio import atomic_write_json
+from src.times import now_text
 
 STATUS_FILE = Path("data/status.json")
 
@@ -29,7 +29,7 @@ class StatusBoard:
         if current and current["message"] == message:
             return
         logger.error(message)
-        self.problems[key] = {"message": message, "since": datetime.now().isoformat()}
+        self.problems[key] = {"message": message, "since": now_text()}
         self._save()
 
     def clear(self, key: str) -> None:
@@ -38,7 +38,7 @@ class StatusBoard:
             self._save()
 
     def polled(self) -> None:
-        self.last_poll_at = datetime.now().isoformat()
+        self.last_poll_at = now_text()
         self._save()
 
     def _save(self) -> None:

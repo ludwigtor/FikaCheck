@@ -3,13 +3,13 @@ Remembers which pull requests have been handled, and at which commit.
 """
 
 import json
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
 from src.jsonio import atomic_write_json
+from src.times import now_text
 
 
 class StateManager:
@@ -106,7 +106,7 @@ class StateManager:
             "head_sha": head_sha,
             "status": status,
             "baseline_sha": head_sha if reviewed else self.baseline(slug, pr_id),
-            "reviewed_at": datetime.now().isoformat(),
+            "reviewed_at": now_text(),
             "ticket_keys": ticket_keys or [],
             "comment_count": comment_count,
             "error_message": error,
@@ -141,7 +141,7 @@ class StateManager:
                 "head_sha": pr.source_commit,
                 "status": "seen",
                 "baseline_sha": None,
-                "reviewed_at": datetime.now().isoformat(),
+                "reviewed_at": now_text(),
                 "comment_count": 0,
             }
         self.save()

@@ -11,6 +11,8 @@ from typing import Any, Dict, Iterator, List, Optional
 
 from loguru import logger
 
+from src.times import now_text, parse_time
+
 # Reading speed for careful review, in changed lines per hour. The usual
 # recommendation is 200 to 500 lines per hour.
 REVIEW_LINES_PER_HOUR = 400
@@ -64,11 +66,10 @@ class Metrics:
     def _append(self, kind: str, entry: Dict[str, Any]) -> None:
         if self.read_only:
             return
-        now = datetime.now()
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
-            with open(self.folder / f"{kind}_{now:%Y-%m-%d}.jsonl", "a", encoding="utf-8") as f:
-                f.write(json.dumps({"timestamp": now.isoformat(), **entry}, ensure_ascii=False) + "\n")
+            with open(self.folder / f"{kind}_{datetime.now():%Y-%m-%d}.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": now_text(), **entry}, ensure_ascii=False) + "\n")
         except OSError as e:
             logger.error(f"Failed to write metrics: {e}")
 
@@ -125,8 +126,9 @@ class Metrics:
         return list(self._entries("indexing", days))
 
     def reviews_in_last_hour(self) -> int:
-        since = (datetime.now() - timedelta(hours=1)).isoformat()
-        return sum(1 for entry in self.reviews(days=2) if entry.get("timestamp", "") >= since)
+        since = datetime.now().astimezone() - timedelta(hours=1)
+        times = [parse_time(entry.get("timestamp")) for entry in self.reviews(days=2)]
+        return sum(1 for time in times if time and time >= since)
 
 
 def summarize(reviews: List[dict]) -> Dict[str, Any]:

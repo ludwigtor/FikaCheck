@@ -11,5 +11,6 @@ If your `config.yaml` says `gpt-5.1-codex-mini`, change it. OpenAI has shut that
 - Optional limit on reviews per hour
 - The control panel shows what is wrong, lets you choose model and lists reviews
 - One expired token no longer stops everything
+- The control panel shows the right time when it runs in Docker
 - `test_review.py` is now `review_pr.py`
 - `reset_vector_stores.py` needs `--yes` to delete
