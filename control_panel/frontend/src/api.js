@@ -16,17 +16,31 @@ export function setPanelPassword(pw) {
   }
 }
 
-export async function apiFetch(path, options = {}) {
+// Validation errors come as a list with one entry per field
+function errorText(detail, status) {
+  if (Array.isArray(detail)) {
+    return detail
+      .map((d) => `${(d.loc || []).at(-1) ?? 'input'}: ${d.msg.replace(/^Value error, /, '')}`)
+      .join('\n');
+  }
+  return detail || `HTTP ${status}`;
+}
+
+export async function apiFetch(path, { json, ...options } = {}) {
   const headers = { ...(options.headers || {}) };
   const pw = getPanelPassword();
-  if (pw) headers['Authorization'] = `Bearer ${pw}`;
+  if (pw) headers.Authorization = `Bearer ${pw}`;
+  if (json !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(json);
+  }
 
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    const err = new Error(body.detail || `HTTP ${res.status}`);
+    const err = new Error(errorText(body.detail, res.status));
     err.status = res.status;
     throw err;
   }
-  return res;
+  return body;
 }

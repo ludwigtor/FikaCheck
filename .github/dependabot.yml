@@ -1,0 +1,18 @@
+version: 2
+updates:
+  - package-ecosystem: pip
+    directories: ["/", "/control_panel"]
+    schedule: {interval: monthly}
+    groups:
+      python: {patterns: ["*"]}
+  - package-ecosystem: npm
+    directory: /control_panel/frontend
+    schedule: {interval: monthly}
+    groups:
+      npm: {patterns: ["*"]}
+  - package-ecosystem: docker
+    directories: ["/", "/control_panel", "/control_panel/frontend"]
+    schedule: {interval: monthly}
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: monthly}

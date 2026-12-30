@@ -1,55 +1,72 @@
 #!/usr/bin/env python3
 """
-Delete all OpenAI vector stores registered in data/vector_stores.json
-and clear the registry. Repos will be re-indexed automatically on the
-next poll cycle (or run `python indexer.py`).
+Delete the vector stores FikaCheck has created at OpenAI, and the files in
+them. Deleting only the store would leave the files counting against the
+account's storage.
 
-Also deletes the underlying file objects: removing (or deleting) a
-vector store does NOT free the org's file storage quota — the files
-live independently and keep counting against it.
+    python scripts/reset_vector_stores.py          show what would be deleted
+    python scripts/reset_vector_stores.py --yes    delete
 
-Usage (from the repo root):
-    python scripts/reset_vector_stores.py
+Repositories are indexed again at the next poll, unless indexing.enabled is
+false in config.yaml.
 """
 
-import json
+import argparse
+import sys
 from pathlib import Path
 
-from dotenv import load_dotenv
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-load_dotenv()
+from dotenv import load_dotenv  # noqa: E402
 
-from openai import OpenAI  # noqa: E402
+from src.config import env  # noqa: E402
+from src.indexer import RepoIndexer, empty_store  # noqa: E402
+from src.jsonio import atomic_write_json  # noqa: E402
+from src.metrics import Metrics  # noqa: E402
 
-client = OpenAI()
 
-registry_path = Path("data/vector_stores.json")
-if registry_path.exists():
-    registry = json.loads(registry_path.read_text())
-    for slug, vs_id in registry.items():
-        # Free the storage quota: delete every file object in the store
-        deleted_files = 0
+def main(client=None, argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Delete FikaCheck's vector stores")
+    parser.add_argument("--yes", action="store_true", help="delete, instead of only listing")
+    args = parser.parse_args(argv)
+
+    indexer = RepoIndexer(client, Metrics())
+    stores = indexer.stores()
+    if not stores:
+        print("No vector stores are registered")
+        return 0
+    for slug, store_id in stores.items():
+        print(f"{slug:40} {store_id}")
+    if not args.yes:
+        print("\nNothing deleted. Run again with --yes to delete these.")
+        return 0
+
+    if client is None:
+        load_dotenv(".env")
+        if not env("OPENAI_API_KEY"):
+            print("OPENAI_API_KEY is not set")
+            return 2
+        import openai
+        client = openai.OpenAI(api_key=env("OPENAI_API_KEY"))
+
+    failed = 0
+    for slug, store_id in list(stores.items()):
         try:
-            while True:
-                page = client.vector_stores.files.list(vector_store_id=vs_id, limit=100)
-                if not page.data:
-                    break
-                for f in page.data:
-                    client.vector_stores.files.delete(vector_store_id=vs_id, file_id=f.id)
-                    try:
-                        client.files.delete(f.id)
-                    except Exception:
-                        pass
-                    deleted_files += 1
+            files = empty_store(client, store_id)
+            client.vector_stores.delete(store_id)
         except Exception as e:
-            print(f"Could not clear files in {vs_id}: {e}")
+            if getattr(e, "status_code", None) != 404:  # 404: already gone
+                failed += 1
+                print(f"Could not delete {store_id}: {e}")
+                continue
+            files = 0
+        # Forgotten one at a time, so an error leaves the rest registered
+        del stores[slug]
+        atomic_write_json(indexer.registry, stores)
+        indexer._manifest_path(slug).unlink(missing_ok=True)
+        print(f"Deleted {store_id} and {files} files")
+    return 1 if failed else 0
 
-        try:
-            client.vector_stores.delete(vs_id)
-            print(f"Deleted {vs_id} ({slug}) — {deleted_files} file objects freed")
-        except Exception as e:
-            print(f"Could not delete {vs_id}: {e}")
-    registry_path.write_text("{}")
-    print("Registry cleared")
-else:
-    print("No registry found")
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -42,62 +42,44 @@ tickets:
     - assignee
 
 # --- AI model ----------------------------------------------------------------
+# Can also be changed in the control panel. Takes effect at the next poll.
 ai:
-  provider: openai
-  model: gpt-5.1-codex-mini   # any OpenAI Responses API model works;
-                              # changes apply on the next poll cycle
-  prompt_generator_model: gpt-4o   # only used by the control panel's
-                                   # "Generate Custom Prompt" button
-  max_tokens: 30000
+  provider: openai           # openai or anthropic (needs OPENAI_API_KEY or ANTHROPIC_API_KEY)
+  model: gpt-6.2-sol         # for Claude: provider anthropic, model claude-opus-5-6
+  effort: medium             # low, medium, high, xhigh or max. Higher thinks longer and uses more tokens.
+  max_steps: 12              # rounds of looking things up before it has to answer
+  # prompt_generator_model: gpt-6.2-sol   # for "Generate Custom Prompt", default: same as model
+  # refusal_fallback: true   # let another Claude model take over if the chosen one declines
 
 # --- Repositories ------------------------------------------------------------
 # Add repos here or via the control panel (http://localhost:8080).
-# Each repo can have its own custom_prompt tuned to its tech stack — the
-# control panel can generate one for you from a tech stack description.
-# Without a custom_prompt, review.default_prompt below is used.
+# Each repo can have its own custom_prompt tuned to its tech stack. The
+# control panel can write one from a tech stack description.
 repositories:
 - name: Example Repo
   slug: your-github-username/example-repo   # or just "example-repo" with git.github.owner set
   provider: github
-  ticket_project: null       # informational — shown in the control panel
+  ticket_project: null       # e.g. PROJ: only look for tickets from this project
   enabled: false
-  auto_approve: false        # approve the PR when no critical issues found
-  index_branch: main         # branch indexed into the vector store
+  auto_approve: false        # approve the PR when no critical issues are found
+  index_branch: main         # branch used for semantic search
   custom_prompt: null        # null = use review.default_prompt
-  review_rules:
-  - security
-  - bugs
-  - performance
 
 # --- Polling -------------------------------------------------------------
 polling:
   interval_seconds: 300
   skip_drafts: true
+  settle_minutes: 0          # wait until a PR has had no new commits for this long
+  max_reviews_per_hour: null # null = no limit
 
 # --- Review engine -----------------------------------------------------------
 review:
-  max_prompt_tokens: 30000
-  default_prompt: "You are a thorough code reviewer. Find real problems that will\
-    \ cause issues in production.\n\nOutput JSON:\n{\"issues\":[{\"severity\":\"critical|warning|info\"\
-    ,\"category\":\"security|performance|code-quality|bug\",\"title\":\"...\",\"description\"\
-    :\"...\",\"file_path\":\"...\",\"line_number\":N,\"code_snippet\":\"...\",\"suggestion\"\
-    :\"...\"}]}\n\nFLAG (in order of priority):\n\nCRITICAL — block merge:\n\
-    - Hardcoded secrets, API keys, passwords, tokens\n- SQL injection (actual string\
-    \ concatenation in queries)\n- XSS / unsafe HTML rendering of user input\n- Authentication\
-    \ / authorization bypass\n- Tokens or PII logged to stdout or files\n- Deserialization\
-    \ of untrusted input\n\nWARNING — request changes:\n- Unhandled exceptions\
-    \ / promise rejections\n- Resources not closed (files, connections, subscriptions)\n\
-    - Race conditions, missing locks where shared state is mutated\n- N+1 queries,\
-    \ obvious memory leaks\n- Missing input validation on external data\n- Optional\
-    \ / nullable values accessed without null checks\n- Errors silently swallowed\
-    \ without logging\n- Breaking changes to public APIs without justification\n\n\
-    INFO — suggest improvement:\n- Magic numbers/strings as constants\n- Duplicated\
-    \ logic that could be extracted\n- Outdated dependencies with known issues\n\n\
-    DO NOT FLAG:\n- Code style, formatting, naming conventions\n- Missing comments\
-    \ / documentation\n- Use of named SQL parameters or ORM methods\n- Subjective\
-    \ preferences\n\nWhen a ticket is provided, verify the change matches the\
-    \ ticket's stated scope.\n\nIf genuinely no issues, return {\"issues\":[]} —\
-    \ but most non-trivial PRs have at least one warning or info.\n"
+  min_severity: warning      # critical, warning or info. Less severe findings are not posted.
+  min_confidence: 0.8        # 0 to 1. Findings the model is less sure of are not posted.
+  incremental: true          # after the first review, only review new commits
+  max_prompt_tokens: 60000   # size of the diff sent. Files that don't fit are listed on the PR.
+  max_file_tokens: 25000     # larger single files are left out
+  default_prompt: null       # null = the built-in prompt (src/prompts.py)
   ignore_files:
   - '*.lock'
   - package-lock.json
@@ -109,6 +91,13 @@ review:
   - node_modules/*
   - .terraform/*
   - terraform.tfstate*
+
+# --- Semantic code search (optional) -----------------------------------------
+# Uploads the source of enabled repositories to an OpenAI vector store. Without
+# OPENAI_API_KEY this is off, and the model uses exact text search instead.
+indexing:
+  enabled: true
+  refresh_hours: 24
 
 # --- State & logging -----------------------------------------------------
 state:

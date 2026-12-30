@@ -13,19 +13,15 @@ from urllib.parse import quote
 
 from loguru import logger
 
+from src.diffs import build_file_diff
 from src.models import PRInfo
-from src.providers.base import GitProvider
+from src.providers.base import ChangesSince, GitProvider
 
 
 class GitLabProvider(GitProvider):
     """Git provider for GitLab."""
 
     name = "gitlab"
-
-    # An incomplete PR list is not just a review gap: state cleanup would
-    # drop the missing PRs and re-review them at the same SHA. Paginate,
-    # with a sanity cap.
-    _MAX_PRS = 200
 
     def __init__(self, config: Dict[str, Any]):
         gl_config = (config.get("git") or {}).get("gitlab") or {}
@@ -80,14 +76,15 @@ class GitLabProvider(GitProvider):
                 url = response.links.get("next", {}).get("url")
                 params = None  # the next-URL already carries the query
 
-            logger.info(f"Found {len(prs)} PRs in {repo_slug}")
+            self.last_error = None
             return prs
 
         except Exception as e:
-            logger.error(f"Error fetching PRs for {repo_slug}: {e}", exc_info=True)
+            self.last_error = self._explain(e)
+            logger.error(f"Error fetching PRs for {repo_slug}: {self.last_error}")
             return None  # None = API error; [] = genuinely no open PRs
 
-    def get_pull_request_diff(self, repo_slug: str, pr_id: int) -> str:
+    def get_pull_request_diff(self, repo_slug: str, pr_id: int) -> Optional[str]:
         """
         GitLab serves the diff per file without git headers — rebuild a
         git-style unified diff so the rest of the pipeline (diff stats,
@@ -109,17 +106,52 @@ class GitLabProvider(GitProvider):
 
             return "".join(chunks)
         except Exception as e:
-            logger.error(f"Error fetching diff for PR #{pr_id}: {e}")
-            return ""
+            logger.error(f"Error fetching diff for PR #{pr_id}: {self._explain(e)}")
+            return None
 
     @staticmethod
-    def _format_file_diff(file_diff: Dict[str, Any]) -> str:
-        old = file_diff.get("old_path", "")
-        new = file_diff.get("new_path", "")
-        body = file_diff.get("diff") or ""
-        if body and not body.endswith("\n"):
-            body += "\n"
-        return f"diff --git a/{old} b/{new}\n--- a/{old}\n+++ b/{new}\n{body}"
+    def _format_file_diff(item: Dict[str, Any]) -> str:
+        body = item.get("diff") or ""
+        return build_file_diff(
+            item.get("old_path", ""), item.get("new_path", ""), body,
+            omitted=not body and bool(item.get("too_large") or item.get("collapsed")),
+        )
+
+    def get_changes_since(self, repo_slug: str, base_sha: str, head_sha: str) -> ChangesSince:
+        try:
+            repository = f"{self.base_url}/projects/{self._project_path(repo_slug)}/repository"
+            response = self._request(
+                "GET", f"{repository}/merge_base", params={"refs[]": [base_sha, head_sha]}
+            )
+            # The old commit is still part of the branch if it is where the two meet
+            if response.status_code in (400, 404) or response.json().get("id") != base_sha:
+                return ChangesSince("unknown")
+            data = self._get_json(
+                f"{repository}/compare",
+                params={"from": base_sha, "to": head_sha, "straight": "true"},
+                timeout=30,
+            )
+            if data.get("compare_timeout"):
+                return ChangesSince("unknown")
+            merged = any(len(c.get("parent_ids") or []) > 1 for c in data.get("commits") or [])
+            diff = "".join(self._format_file_diff(item) for item in data.get("diffs") or [])
+            return ChangesSince("merged" if merged else "linear", diff)
+        except Exception as e:
+            logger.warning(f"Could not compare commits in {repo_slug}: {self._explain(e)}")
+            return ChangesSince("unknown")
+
+    def get_branch_head(self, repo_slug: str, branch: str) -> Optional[str]:
+        try:
+            project = self._project_path(repo_slug)
+            url = f"{self.base_url}/projects/{project}/repository/branches/{quote(branch, safe='')}"
+            return self._get_json(url)["commit"]["id"]
+        except Exception as e:
+            logger.warning(f"Could not read branch {branch} in {repo_slug}: {self._explain(e)}")
+            return None
+
+    def download_archive(self, repo_slug: str, ref: str) -> Optional[bytes]:
+        url = f"{self.base_url}/projects/{self._project_path(repo_slug)}/repository/archive.zip"
+        return self._download(url, params={"sha": ref})
 
     # ------------------------------------------------------------------
     # Repo-aware file access (used by agentic review and the indexer)
@@ -138,7 +170,7 @@ class GitLabProvider(GitProvider):
                 return None
 
             response.raise_for_status()
-            return response.text
+            return self._text(response)
 
         except Exception as e:
             logger.error(f"Error fetching file {file_path}: {e}")
@@ -194,7 +226,7 @@ class GitLabProvider(GitProvider):
             logger.debug(f"Posted comment to PR #{pr_id}")
             return True
         except Exception as e:
-            logger.error(f"Error posting comment: {e}")
+            logger.error(f"Error posting comment: {self._explain(e)}")
             return False
 
     def post_inline_comment(
@@ -205,31 +237,33 @@ class GitLabProvider(GitProvider):
         line_number: int,
         comment: str,
         commit_sha: Optional[str] = None,
+        old_path: Optional[str] = None,
+        old_line: Optional[int] = None,
     ) -> bool:
         try:
             project = self._project_path(repo_slug)
             refs = self._get_diff_refs(project, repo_slug, pr_id, commit_sha)
 
             url = f"{self.base_url}/projects/{project}/merge_requests/{pr_id}/discussions"
-            payload = {
-                "body": comment,
-                "position": {
-                    "position_type": "text",
-                    "base_sha": refs["base_sha"],
-                    "head_sha": refs["head_sha"],
-                    "start_sha": refs["start_sha"],
-                    "new_path": file_path,
-                    "old_path": file_path,
-                    "new_line": line_number,
-                },
+            position = {
+                "position_type": "text",
+                "base_sha": refs["base_sha"],
+                "head_sha": refs["head_sha"],
+                "start_sha": refs["start_sha"],
+                "new_path": file_path,
+                "old_path": old_path or file_path,
+                "new_line": line_number,
             }
+            if old_line:  # an unchanged line exists on both sides
+                position["old_line"] = old_line
+            payload = {"body": comment, "position": position}
             response = self._request("POST", url, json=payload, timeout=10)
             # 400 = position not in the diff — caller falls back to a note
             response.raise_for_status()
             logger.debug(f"Posted inline comment to {file_path}:{line_number}")
             return True
         except Exception as e:
-            logger.error(f"Error posting inline comment: {e}")
+            logger.warning(f"Inline comment not accepted: {self._explain(e)}")
             return False
 
     def _get_diff_refs(
@@ -253,7 +287,7 @@ class GitLabProvider(GitProvider):
             logger.info(f"Approved PR #{pr_id} in {repo_slug}")
             return True
         except Exception as e:
-            logger.error(f"Error approving PR #{pr_id}: {e}")
+            logger.error(f"Error approving PR #{pr_id}: {self._explain(e)}")
             return False
 
     def test_connection(self) -> bool:
@@ -264,7 +298,8 @@ class GitLabProvider(GitProvider):
             logger.info(f"GitLab connection successful. Authenticated as: {username}")
             return True
         except Exception as e:
-            logger.error(f"GitLab connection test failed: {e}")
+            self.last_error = self._explain(e)
+            logger.error(f"GitLab connection test failed: {self.last_error}")
             return False
 
     # ------------------------------------------------------------------

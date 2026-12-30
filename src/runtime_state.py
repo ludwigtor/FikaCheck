@@ -7,10 +7,10 @@ never start posting comments before someone presses Start.
 """
 
 import json
-from datetime import datetime
 from pathlib import Path
 
 from src.jsonio import atomic_write_json
+from src.times import now_text
 
 REVIEWER_STATE_FILE = Path("data/reviewer_state.json")
 
@@ -29,5 +29,5 @@ def is_paused() -> bool:
 def set_paused(paused: bool) -> None:
     atomic_write_json(
         REVIEWER_STATE_FILE,
-        {"paused": paused, "updated_at": datetime.now().isoformat()},
+        {"paused": paused, "updated_at": now_text()},
     )

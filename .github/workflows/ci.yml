@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Nothing here needs or gets a secret. No model is ever called.
+jobs:
+  reviewer:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: "**/requirements*.txt"
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - name: Check the credential guards first
+        run: pytest tests/test_safety.py
+      - run: pytest
+      - name: Offline demo review
+        run: python review_pr.py --demo
+
+  panel:
+    name: Control panel
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: control_panel/frontend
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: control_panel/frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  docker:
+    name: Docker images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: cp config.example.yaml config.yaml
+      - run: docker compose config --quiet
+      - run: docker compose build
+      - name: Demo review in the container, without network
+        run: docker run --rm --network none "$(docker compose config --images reviewer | head -1)" python review_pr.py --demo
+      - name: The panel answers through nginx
+        run: |
+          docker compose up -d control-panel-api control-panel-web
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:8080/api/reviewer/status && break
+            sleep 1
+          done
+          curl -fsS http://localhost:8080/api/reviewer/status | grep -q '"paused":true'
+          curl -fsS http://localhost:8080/ | grep -q FikaCheck
+      - if: failure()
+        run: docker compose logs

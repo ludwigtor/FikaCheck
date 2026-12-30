@@ -12,7 +12,8 @@ services:
       - BITBUCKET_WORKSPACE=${BITBUCKET_WORKSPACE:-}
       - JIRA_API_TOKEN=${JIRA_API_TOKEN:-}
       - JIRA_EMAIL=${JIRA_EMAIL:-}
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
     volumes:
       - ./config.yaml:/app/config.yaml
@@ -30,7 +31,10 @@ services:
     container_name: fikacheck-control-api
     restart: unless-stopped
     environment:
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      # For the prompt generator, and to know which models can be chosen
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - BITBUCKET_WORKSPACE=${BITBUCKET_WORKSPACE:-}
       - PANEL_PASSWORD=${PANEL_PASSWORD:-}
     volumes:
       - ./config.yaml:/app/config.yaml

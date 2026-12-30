@@ -1,252 +1,139 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import Dashboard from './Dashboard';
-import RepoStats from './RepoStats';
-import RepoList from './RepoList';
-import AddRepoModal from './AddRepoModal';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch, setPanelPassword } from './api';
+import Login from './Login';
+import Notices from './Notices';
+import ReposPage from './ReposPage';
+import ReviewsPage from './ReviewsPage';
+import SettingsPage from './SettingsPage';
+import Sidebar from './Sidebar';
 import './App.css';
 
-function App() {
-  const [repos, setRepos] = useState([]);
-  const [dashboard, setDashboard] = useState(null);
-  const [showAddModal, setShowAddModal] = useState(false);
-  const [editingRepo, setEditingRepo] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [reviewerPaused, setReviewerPaused] = useState(true);
-  const [reviewerLoading, setReviewerLoading] = useState(false);
-  const [needsLogin, setNeedsLogin] = useState(false);
-  const [pwInput, setPwInput] = useState('');
-  const [loginError, setLoginError] = useState('');
-  const [theme, setTheme] = useState(() => {
-    const saved = typeof window !== 'undefined' ? localStorage.getItem('theme') : null;
-    if (saved === 'dark' || saved === 'light') return saved;
-    // Default to dark mode for first-time users
-    return 'dark';
-  });
+const PAGES = ['reviews', 'repositories', 'settings'];
 
-  // Apply theme to <html> so CSS variables flip site-wide
+// The page is kept in the address, so reload and the back button work
+function usePage() {
+  const read = () => {
+    const name = window.location.hash.slice(1);
+    return PAGES.includes(name) ? name : PAGES[0];
+  };
+  const [page, setPage] = useState(read);
+  useEffect(() => {
+    const onChange = () => setPage(read());
+    window.addEventListener('hashchange', onChange);
+    return () => window.removeEventListener('hashchange', onChange);
+  }, []);
+  useEffect(() => { window.scrollTo(0, 0); }, [page]);
+  const go = (name) => {
+    window.location.hash = name;
+    setPage(name);
+  };
+  return [page, go];
+}
+
+function useTheme() {
+  const [theme, setTheme] = useState(() => (localStorage.getItem('theme') === 'light' ? 'light' : 'dark'));
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem('theme', theme);
   }, [theme]);
+  return [theme, setTheme];
+}
 
-  const toggleTheme = () => setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
+function App() {
+  const [page, go] = usePage();
+  const [theme, setTheme] = useTheme();
+  const [days, setDays] = useState(30);
+  const [repoFilter, setRepoFilter] = useState('');
+  const [data, setData] = useState(null); // { repos, totals, status }
+  const [error, setError] = useState('');
+  const [locked, setLocked] = useState(false);
 
-  // Returns true on success, false when the panel password is missing/wrong
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  // Only the newest request counts: an answer for 30 days may arrive after
+  // the one for all time that was asked for later
+  const newest = useRef(0);
+  const load = useCallback(async () => {
+    const request = ++newest.current;
+    const outdated = () => request !== newest.current;
     try {
-      const [reposRes, dashRes, statusRes] = await Promise.all([
-        apiFetch('/repos'),
-        apiFetch('/dashboard'),
-        apiFetch('/reviewer/status')
+      const [repos, totals, status] = await Promise.all([
+        apiFetch(`/repos?days=${days}`),
+        apiFetch(`/dashboard?days=${days}`),
+        apiFetch('/reviewer/status'),
       ]);
-      setRepos(await reposRes.json());
-      setDashboard(await dashRes.json());
-      setReviewerPaused((await statusRes.json()).paused);
-      setNeedsLogin(false);
+      if (outdated()) return true;
+      setData({ repos, totals, status, loadedAt: Date.now() });
+      setLocked(false);
+      setError('');
       return true;
-    } catch (error) {
-      if (error.status === 401) {
-        setNeedsLogin(true);
-      } else {
-        console.error('Failed to fetch data:', error);
-      }
+    } catch (e) {
+      if (outdated()) return false;
+      if (e.status === 401) setLocked(true);
+      else setError(`The panel could not load: ${e.message}`);
       return false;
-    } finally {
-      setLoading(false);
     }
-  }, []);
+  }, [days]);
 
+  // Every minute, so that a panel left open stays current
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+    load();
+    const timer = setInterval(load, 60000);
+    return () => clearInterval(timer);
+  }, [load]);
 
-  const fetchData = loadAll;
-
-  const handleLogin = async (e) => {
-    e.preventDefault();
-    setPanelPassword(pwInput.trim());
-    setLoginError('');
-    const ok = await loadAll();
-    if (!ok) {
-      setPanelPassword('');
-      setLoginError('Wrong password — try again.');
-    } else {
-      setPwInput('');
-    }
+  const unlock = async (password) => {
+    setPanelPassword(password);
+    const ok = await load();
+    if (!ok) setPanelPassword('');
+    return ok;
   };
 
-  const handleAuthError = (error, action) => {
-    if (error.status === 401) {
-      setPanelPassword('');
-      setNeedsLogin(true);
-    } else {
-      alert(`Failed to ${action}: ${error.message}`);
-      console.error(error);
-    }
-  };
-
-  const handleToggleReviewer = async () => {
-    setReviewerLoading(true);
+  const toggleReviewer = async () => {
     try {
-      const endpoint = reviewerPaused ? 'start' : 'pause';
-      const res = await apiFetch(`/reviewer/${endpoint}`, { method: 'POST' });
-      setReviewerPaused((await res.json()).paused);
-    } catch (error) {
-      handleAuthError(error, 'toggle reviewer');
-    } finally {
-      setReviewerLoading(false);
+      await apiFetch(`/reviewer/${data.status.paused ? 'start' : 'pause'}`, { method: 'POST' });
+      await load();
+    } catch (e) {
+      setError(e.message);
     }
   };
 
-  const handleAddRepo = () => {
-    setEditingRepo(null);
-    setShowAddModal(true);
-  };
-
-  const handleEditRepo = (repo) => {
-    setEditingRepo(repo);
-    setShowAddModal(true);
-  };
-
-  const handleDeleteRepo = async (slug) => {
-    if (!window.confirm(`Delete repository ${slug}?`)) return;
-
-    try {
-      await apiFetch(`/repos/${encodeURIComponent(slug)}`, { method: 'DELETE' });
-      await fetchData();
-    } catch (error) {
-      handleAuthError(error, 'delete repository');
-    }
-  };
-
-  const handleToggleEnabled = async (repo) => {
-    try {
-      const updated = { ...repo, enabled: !repo.enabled };
-      await apiFetch(`/repos/${encodeURIComponent(repo.slug)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updated)
-      });
-      await fetchData();
-    } catch (error) {
-      handleAuthError(error, 'update repository');
-    }
-  };
-
-  const handleSaveRepo = async (repoData) => {
-    try {
-      const method = editingRepo ? 'PUT' : 'POST';
-      const url = editingRepo
-        ? `/repos/${encodeURIComponent(editingRepo.slug)}`
-        : '/repos';
-
-      await apiFetch(url, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(repoData)
-      });
-
-      setShowAddModal(false);
-      await fetchData();
-    } catch (error) {
-      handleAuthError(error, 'save repository');
-    }
-  };
-
-  if (needsLogin) {
-    return (
-      <div className="app">
-        <div className="login-wrap">
-          <form className="login-card" onSubmit={handleLogin}>
-            <img src="/logo.png" alt="" className="login-logo" />
-            <h1>FikaCheck</h1>
-            <p className="login-hint">This control panel is password protected.</p>
-            <input
-              type="password"
-              placeholder="Panel password"
-              value={pwInput}
-              onChange={(e) => setPwInput(e.target.value)}
-              autoFocus
-            />
-            {loginError && <div className="login-error">{loginError}</div>}
-            <button className="btn btn-primary" type="submit">Unlock</button>
-          </form>
-        </div>
-      </div>
-    );
-  }
-
-  if (loading) {
-    return (
-      <div className="app">
-        <div className="loading">Loading...</div>
-      </div>
-    );
-  }
+  if (locked) return <Login onUnlock={unlock} />;
 
   return (
-    <div className="app">
-      {/* Top bar: brand on the left, reviewer control + theme on the right */}
-      <header className="topbar">
-        <div className="topbar-brand">
-          <img src="/logo.png" alt="" className="topbar-logo" />
-          <div className="topbar-titles">
-            <h1>FikaCheck</h1>
-            <span className="topbar-tagline">Your code gets reviewed while you have fika</span>
-          </div>
-        </div>
-        <div className="topbar-controls">
-          <div className="reviewer-status">
-            <span className={`status-dot ${reviewerPaused ? 'paused' : 'running'}`} />
-            <span className="status-label">
-              {reviewerPaused ? 'Paused' : 'Running'}
-            </span>
-          </div>
-          <button
-            className={`reviewer-btn ${reviewerPaused ? 'btn-start' : 'btn-pause'}`}
-            onClick={handleToggleReviewer}
-            disabled={reviewerLoading}
-          >
-            {reviewerLoading
-              ? '...'
-              : reviewerPaused
-              ? '▶ Start'
-              : '⏸ Pause'}
-          </button>
-          <button
-            className="theme-toggle"
-            onClick={toggleTheme}
-            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            aria-label="Toggle theme"
-          >
-            {theme === 'dark' ? '☀️' : '🌙'}
-          </button>
-        </div>
-      </header>
-
-      <main className="main">
-        <Dashboard stats={dashboard} />
-
-        <RepoList
-          repos={repos}
-          onAdd={handleAddRepo}
-          onEdit={handleEditRepo}
-          onDelete={handleDeleteRepo}
-          onToggleEnabled={handleToggleEnabled}
-        />
-
-        <RepoStats repos={repos} />
+    <div className="shell">
+      <Sidebar
+        page={page}
+        onPage={go}
+        paused={data?.status.paused}
+        onToggle={toggleReviewer}
+        theme={theme}
+        onTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+      />
+      <main>
+        <Notices error={error} problems={data?.status.problems} />
+        {!data && !error && <p className="quiet">Loading...</p>}
+        {data && page === 'reviews' && (
+          <ReviewsPage
+            totals={data.totals}
+            repos={data.repos}
+            refresh={data.loadedAt}
+            days={days}
+            onDays={setDays}
+            repo={repoFilter}
+            onRepo={setRepoFilter}
+            onAddRepo={() => go('repositories')}
+          />
+        )}
+        {data && page === 'repositories' && (
+          <ReposPage
+            repos={data.repos}
+            days={days}
+            onChanged={load}
+            onError={setError}
+            onShowReviews={(slug) => { setRepoFilter(slug); go('reviews'); }}
+          />
+        )}
+        {data && page === 'settings' && <SettingsPage />}
       </main>
-
-      {showAddModal && (
-        <AddRepoModal
-          repo={editingRepo}
-          onClose={() => setShowAddModal(false)}
-          onSave={handleSaveRepo}
-        />
-      )}
     </div>
   );
 }
