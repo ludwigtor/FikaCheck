@@ -1,5 +1,5 @@
 anthropic==2.25.0
-fastapi==0.169.0
+fastapi==0.170.1
 loguru==0.8.0
 openai==3.76.1
 pydantic==2.14.4
